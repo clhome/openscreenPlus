@@ -337,7 +337,11 @@ export function registerIpcHandlers(
 
   ipcMain.handle('open-external-url', async (_: unknown, url: string) => {
     try {
-      await shell.openExternal(url)
+      const parsed = new URL(url)
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        return { success: false, error: `Blocked disallowed URL protocol: ${parsed.protocol}` }
+      }
+      await shell.openExternal(parsed.toString())
       return { success: true }
     } catch (error) {
       console.error('Failed to open URL:', error)

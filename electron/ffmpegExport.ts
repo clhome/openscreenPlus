@@ -23,25 +23,33 @@ function getFfmpegPath(): string {
   return 'ffmpeg';
 }
 
-// 获取当前系统主流显卡类型，用于优化编码
+// 获取当前系统主流显卡类型，用于优化编码（带内存缓存，避免重复同步阻塞主进程）
+let cachedGpuType: 'nvidia' | 'amd' | 'intel' | 'cpu' | null = null;
+
 function getGpuType(): 'nvidia' | 'amd' | 'intel' | 'cpu' {
-  if (process.platform !== 'win32') return 'cpu';
+  if (cachedGpuType !== null) return cachedGpuType;
+  if (process.platform !== 'win32') {
+    cachedGpuType = 'cpu';
+    return cachedGpuType;
+  }
   try {
     const { execSync } = require('child_process');
-    // 使用 PowerShell 获取显卡名称
     const output = execSync(
-      'powershell -Command "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name"'
+      'powershell -NoProfile -NonInteractive -Command "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name"',
+      { timeout: 3000 }
     ).toString();
     const lowerOut = output.toLowerCase();
 
-    if (lowerOut.includes('nvidia')) return 'nvidia';
-    if (lowerOut.includes('amd') || lowerOut.includes('radeon')) return 'amd';
-    if (lowerOut.includes('intel')) return 'intel';
-    
-    return 'cpu';
+    if (lowerOut.includes('nvidia')) cachedGpuType = 'nvidia';
+    else if (lowerOut.includes('amd') || lowerOut.includes('radeon')) cachedGpuType = 'amd';
+    else if (lowerOut.includes('intel')) cachedGpuType = 'intel';
+    else cachedGpuType = 'cpu';
+
+    return cachedGpuType;
   } catch (e) {
     console.error('[FFmpegExport] GPU 探测失败，回退至 CPU:', e);
-    return 'cpu';
+    cachedGpuType = 'cpu';
+    return cachedGpuType;
   }
 }
 

@@ -191,17 +191,36 @@ export class VideoExporter {
 
     await this.initializeEncoder();
 
-    this.audioExtractor = new AudioExtractor({
-      videoUrl: this.config.videoUrl,
-      trimRegions: this.config.trimRegions?.map((t) => ({ startMs: t.startMs, endMs: t.endMs })),
-    });
-    this.hasAudio = await this.audioExtractor.decode();
+    const hasTrims = Boolean(this.config.trimRegions && this.config.trimRegions.length > 0);
+    // 无 Trim 时直接通过 MP4Demuxer 流式透传原生 AAC 音轨，避免全文件读入内存（消除 1GB+ 内存尖峰）
+    const usePassthroughAudio = !hasTrims;
+    let passthroughAudioConfig: {
+      codec: string;
+      sampleRate: number;
+      numberOfChannels: number;
+      description?: Uint8Array;
+    } | null = null;
+    const passthroughAudioChunks: EncodedAudioChunk[] = [];
+    let muxerInitialized = false;
 
-    this.muxer = new VideoMuxer({ ...this.config, codec: this.activeCodec }, this.hasAudio);
-    await this.muxer.initialize();
+    const ensureMuxerReady = async (withAudio: boolean) => {
+      if (muxerInitialized) return;
+      muxerInitialized = true;
+      this.hasAudio = withAudio;
+      this.muxer = new VideoMuxer({ ...this.config, codec: this.activeCodec }, withAudio);
+      await this.muxer.initialize();
+    };
 
-    if (this.hasAudio) {
-      this.audioChunks = await this.audioExtractor.getAllEncodedChunks();
+    if (!usePassthroughAudio) {
+      this.audioExtractor = new AudioExtractor({
+        videoUrl: this.config.videoUrl,
+        trimRegions: this.config.trimRegions?.map((t) => ({ startMs: t.startMs, endMs: t.endMs })),
+      });
+      this.hasAudio = await this.audioExtractor.decode();
+      await ensureMuxerReady(this.hasAudio);
+      if (this.hasAudio) {
+        this.audioChunks = await this.audioExtractor.getAllEncodedChunks();
+      }
     }
 
     return await new Promise<ExportResult>((resolve, reject) => {
@@ -209,6 +228,7 @@ export class VideoExporter {
       let isDecoderFlushed = false;
       const pendingFrames: VideoFrame[] = [];
       let wakePump: (() => void) | null = null;
+      let firstFrameTimeUs: number | null = null;
 
       const notifyPump = () => {
         if (wakePump) {
@@ -220,12 +240,31 @@ export class VideoExporter {
 
       const finishExport = async () => {
         try {
+          if (!muxerInitialized) {
+            await ensureMuxerReady(passthroughAudioChunks.length > 0);
+          }
+
           if (this.encoder && this.encoder.state === 'configured') {
             await this.encoder.flush();
             this.encoder.close();
           }
 
-          if (this.audioChunks.length > 0 && this.muxer) {
+          if (usePassthroughAudio && passthroughAudioChunks.length > 0 && this.muxer) {
+            const firstAudioMeta: EncodedAudioChunkMetadata | undefined = passthroughAudioConfig
+              ? {
+                  decoderConfig: {
+                    codec: passthroughAudioConfig.codec,
+                    sampleRate: passthroughAudioConfig.sampleRate,
+                    numberOfChannels: passthroughAudioConfig.numberOfChannels,
+                    description: passthroughAudioConfig.description,
+                  },
+                }
+              : undefined;
+            for (let i = 0; i < passthroughAudioChunks.length; i++) {
+              await this.muxer.addAudioChunk(passthroughAudioChunks[i], i === 0 ? firstAudioMeta : undefined);
+            }
+            passthroughAudioChunks.length = 0;
+          } else if (this.audioChunks.length > 0 && this.muxer) {
             for (const { chunk, meta } of this.audioChunks) {
               await this.muxer.addAudioChunk(chunk, meta);
             }
@@ -265,7 +304,15 @@ export class VideoExporter {
             }
 
             const frame = pendingFrames.shift()!;
-            const frameTime = frame.timestamp / 1_000_000;
+            // VFR 首帧时间戳归零对齐，防止首帧非 0 导致开头多补重复静止帧
+            if (firstFrameTimeUs === null) {
+              firstFrameTimeUs = frame.timestamp;
+            }
+            const frameTime = Math.max(0, (frame.timestamp - firstFrameTimeUs) / 1_000_000);
+
+            if (!muxerInitialized) {
+              await ensureMuxerReady(passthroughAudioConfig !== null);
+            }
 
             let inSegment = false;
             let mappedTime = 0;
@@ -376,6 +423,18 @@ export class VideoExporter {
             decoder.decode(chunk);
           }
         },
+        onAudioConfig: usePassthroughAudio
+          ? (audioCfg) => {
+              passthroughAudioConfig = audioCfg;
+            }
+          : undefined,
+        onAudioChunk: usePassthroughAudio
+          ? (audioChunk) => {
+              if (!this.cancelled) {
+                passthroughAudioChunks.push(audioChunk);
+              }
+            }
+          : undefined,
         onDone: () => {
           if (decoder && decoder.state === 'configured') {
             decoder

@@ -18,3 +18,10 @@
 - [x] 2.3 实现 macOS 条件编译适配层（ScreenCaptureKit + VideoToolbox）
 - [x] 2.4 接入 Electron 主进程与 `src/hooks/useScreenRecorder.ts`：替换 `MediaRecorder`，修正高 DPI 鼠标坐标映射，更新 `electron-builder.json5`
 - [x] 2.5 Phase 2 完整测试与验证（Rust `cargo fmt`/`clippy`/`test`/`build`、Electron 构建、录制与导出端到端测试）
+
+## P0 / P1 安全性、可靠性、性能与资源占用深度加固
+
+- [x] 3.1 原生录屏音频推流解耦：独立 20ms 音频泵线程，彻底消除静止画面丢音/断音
+- [x] 3.2 `MP4Demuxer` + `VideoExporter` 音频零拷贝流式透传（无 Trim 场景消除 1GB+ 视频内存尖峰）与 VFR 首帧时间归零对齐
+- [x] 3.3 `FrameRenderer` 动态开关空跑 `BlurFilter`/`CasSharpenFilter`，减少显存与多余全屏 GPU Pass
+- [x] 3.4 主进程安全与资源回收加固：`ffmpeg:save-video` 路径白名单、`open-external-url` 协议白名单、`export-stream:write` 边界校验、窗口销毁自动回收句柄、24h 残留临时文件清理、`getGpuType()` 缓存与 Sidecar 空闲自动退出

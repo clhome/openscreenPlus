@@ -455,17 +455,56 @@ app.whenReady().then(async () => {
   });
 
   // ── 导出：流式分块写盘（避免 4K 导出内存峰值与二次 IPC 拷贝） ───────
-  const activeExportStreams = new Map<string, { handle: Awaited<ReturnType<typeof fs.open>>; filePath: string }>();
+  const EXPORT_TEMP_DIR = path.join(app.getPath('temp'), 'openscreenplus-exports');
+  const MAX_STREAM_CHUNK_BYTES = 32 * 1024 * 1024; // 单块上限 32 MiB，防止恶意超大分配
+  const activeExportStreams = new Map<
+    string,
+    { handle: Awaited<ReturnType<typeof fs.open>>; filePath: string; ownerId: number }
+  >();
 
-  ipcMain.handle('export-stream:open', async (_event, fileName: string) => {
+  // 启动时异步清理超过 24 小时的残留临时导出文件，防止崩溃堆积磁盘
+  void (async () => {
+    try {
+      await fs.mkdir(EXPORT_TEMP_DIR, { recursive: true });
+      const entries = await fs.readdir(EXPORT_TEMP_DIR);
+      const now = Date.now();
+      for (const name of entries) {
+        const full = path.join(EXPORT_TEMP_DIR, name);
+        const st = await fs.stat(full).catch(() => null);
+        if (st && st.isFile() && now - st.mtimeMs > 24 * 60 * 60 * 1000) {
+          await fs.unlink(full).catch(() => undefined);
+        }
+      }
+    } catch {
+      // ignore startup cleanup errors
+    }
+  })();
+
+  const cleanupStreamsForOwner = async (ownerId: number) => {
+    for (const [id, entry] of activeExportStreams.entries()) {
+      if (entry.ownerId === ownerId) {
+        activeExportStreams.delete(id);
+        await entry.handle.close().catch(() => undefined);
+        await fs.unlink(entry.filePath).catch(() => undefined);
+      }
+    }
+  };
+
+  ipcMain.handle('export-stream:open', async (event, fileName: string) => {
     try {
       const safeName = path.basename(fileName || `export_${Date.now()}.mp4`);
-      const tempDir = path.join(app.getPath('temp'), 'openscreenplus-exports');
-      await fs.mkdir(tempDir, { recursive: true });
-      const filePath = path.join(tempDir, safeName);
+      await fs.mkdir(EXPORT_TEMP_DIR, { recursive: true });
+      const filePath = path.join(EXPORT_TEMP_DIR, safeName);
       const handle = await fs.open(filePath, 'w+');
       const streamId = `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-      activeExportStreams.set(streamId, { handle, filePath });
+      const ownerId = event.sender.id;
+      activeExportStreams.set(streamId, { handle, filePath, ownerId });
+
+      // 渲染窗口异常关闭或刷新时自动释放句柄并清理残余临时文件
+      event.sender.once('destroyed', () => {
+        void cleanupStreamsForOwner(ownerId);
+      });
+
       return { ok: true, streamId, filePath };
     } catch (err: unknown) {
       console.error('[ExportStream] 创建流式文件失败:', err);
@@ -481,7 +520,13 @@ app.whenReady().then(async () => {
         if (!entry) {
           return { ok: false, error: '导出流句柄不存在或已关闭' };
         }
+        if (!Number.isSafeInteger(position) || position < 0) {
+          return { ok: false, error: '非法的写入偏移量' };
+        }
         const buf = data instanceof Uint8Array ? Buffer.from(data.buffer, data.byteOffset, data.byteLength) : Buffer.from(data);
+        if (buf.byteLength > MAX_STREAM_CHUNK_BYTES) {
+          return { ok: false, error: '单次写入分块超出安全上限 (32 MiB)' };
+        }
         await entry.handle.write(buf, 0, buf.byteLength, position);
         return { ok: true };
       } catch (err: unknown) {
@@ -595,10 +640,22 @@ app.whenReady().then(async () => {
       const fsSync = require('node:fs');
       const parentWindow = BrowserWindow.getFocusedWindow();
       
-      // 检查临时文件是否存在
-      const absoluteTempPath = path.isAbsolute(tempPath) 
-        ? tempPath 
-        : path.join(process.cwd(), tempPath);
+      // 检查临时文件是否存在，并严格校验路径位于受控目录（防止路径穿越误删任意文件）
+      const absoluteTempPath = path.resolve(
+        path.isAbsolute(tempPath) ? tempPath : path.join(EXPORT_TEMP_DIR, path.basename(tempPath))
+      );
+      const allowedRoots = [
+        path.resolve(EXPORT_TEMP_DIR),
+        path.resolve(RECORDINGS_DIR),
+        path.resolve(process.cwd()),
+      ];
+      const isAllowedPath = allowedRoots.some((root) => {
+        const rel = path.relative(root, absoluteTempPath);
+        return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+      });
+      if (!isAllowedPath || !absoluteTempPath.toLowerCase().endsWith('.mp4')) {
+        return { success: false, message: '拒绝访问受控导出目录以外的文件路径' };
+      }
 
       if (!fsSync.existsSync(absoluteTempPath)) {
         return { success: false, message: '找不到临时导出文件' };

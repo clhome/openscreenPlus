@@ -452,12 +452,13 @@ export class FrameRenderer {
     const timeMs = this.currentVideoTime * 1000;
     const motionIntensity = this.updateAnimationState(timeMs);
 
-    // 根据实际缩放比例动态调节 CAS 锐化强度：
-    // 原画 1:1 无缩放时关闭锐化；缩小或 Zoom 放大时温和锐化保持文字边缘清晰
+    // 根据实际缩放比例动态调节 CAS 锐化强度并动态开关空跑 Filter（省下 1~2 次全屏 GPU Pass 与显存）
     if (this.casFilter) {
       const effectiveScale = this.layoutCache.baseScale * this.animationState.scale;
       const needsSharpen = Math.abs(effectiveScale - 1.0) > 0.02;
-      this.casFilter.sharpness = needsSharpen ? (effectiveScale < 1.0 ? 0.45 : 0.32) : 0.0;
+      const sharpness = needsSharpen ? (effectiveScale < 1.0 ? 0.45 : 0.32) : 0.0;
+      this.casFilter.sharpness = sharpness;
+      this.casFilter.enabled = sharpness > 0.001;
     }
 
     applyZoomTransform({
@@ -472,6 +473,10 @@ export class FrameRenderer {
       isPlaying: true,
       motionBlurEnabled: this.config.motionBlurEnabled ?? true,
     });
+
+    if (this.blurFilter) {
+      this.blurFilter.enabled = this.blurFilter.blur > 0.01;
+    }
 
     // 增量更新标注层（仅当当前可见标注集合发生变化时重绘）
     await this.updateAnnotationsIfNeeded(timeMs);

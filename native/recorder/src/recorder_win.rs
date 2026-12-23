@@ -4,6 +4,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
@@ -29,10 +30,10 @@ use crate::protocol::{
 
 struct SharedState {
     paused: Arc<AtomicBool>,
-    stop_requested: AtomicBool,
+    stop_requested: Arc<AtomicBool>,
     frames: AtomicU64,
     audio_enabled: bool,
-    audio_mixer: Mutex<Option<AudioMixerCapture>>,
+    encoder: Arc<Mutex<Option<VideoEncoder>>>,
 }
 
 struct HandlerFlags {
@@ -46,7 +47,6 @@ struct HandlerFlags {
 }
 
 struct WgcCaptureHandler {
-    encoder: Option<VideoEncoder>,
     shared: Arc<SharedState>,
 }
 
@@ -79,10 +79,11 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
             &f.output_path,
         )?;
 
-        Ok(Self {
-            encoder: Some(encoder),
-            shared: f.shared,
-        })
+        if let Ok(mut guard) = f.shared.encoder.lock() {
+            *guard = Some(encoder);
+        }
+
+        Ok(Self { shared: f.shared })
     }
 
     fn on_frame_arrived(
@@ -91,9 +92,6 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
         capture_control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
         if self.shared.stop_requested.load(Ordering::Relaxed) {
-            if let Some(enc) = self.encoder.take() {
-                enc.finish()?;
-            }
             capture_control.stop();
             return Ok(());
         }
@@ -102,28 +100,17 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
             return Ok(());
         }
 
-        if let Some(enc) = self.encoder.as_mut() {
+        if let Ok(mut guard) = self.shared.encoder.lock()
+            && let Some(enc) = guard.as_mut()
+        {
             enc.send_frame(frame)?;
             self.shared.frames.fetch_add(1, Ordering::Relaxed);
-
-            if self.shared.audio_enabled
-                && let Ok(guard) = self.shared.audio_mixer.lock()
-                && let Some(mixer) = guard.as_ref()
-            {
-                let pcm = mixer.drain_pcm();
-                if !pcm.is_empty() {
-                    let _ = enc.send_audio_buffer(&pcm, 0);
-                }
-            }
         }
 
         Ok(())
     }
 
     fn on_closed(&mut self) -> Result<(), Self::Error> {
-        if let Some(enc) = self.encoder.take() {
-            enc.finish()?;
-        }
         Ok(())
     }
 }
@@ -131,6 +118,7 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
 struct ActiveSession {
     control: CaptureControl<WgcCaptureHandler, Box<dyn std::error::Error + Send + Sync>>,
     shared: Arc<SharedState>,
+    audio_pump_handle: Option<JoinHandle<()>>,
     output_path: String,
     width: u32,
     height: u32,
@@ -198,15 +186,17 @@ impl NativeRecorder {
         };
 
         let paused_flag = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::new(AtomicBool::new(false));
         let audio_mixer = AudioMixerCapture::start(&config.audio_mode, Arc::clone(&paused_flag))?;
         let audio_enabled = audio_mixer.is_some();
 
+        let encoder_arc = Arc::new(Mutex::new(None));
         let shared = Arc::new(SharedState {
-            paused: paused_flag,
-            stop_requested: AtomicBool::new(false),
+            paused: Arc::clone(&paused_flag),
+            stop_requested: Arc::clone(&stop_flag),
             frames: AtomicU64::new(0),
             audio_enabled,
-            audio_mixer: Mutex::new(audio_mixer),
+            encoder: Arc::clone(&encoder_arc),
         });
 
         let min_interval =
@@ -277,9 +267,44 @@ impl NativeRecorder {
             (width, height, bitrate, ctrl)
         };
 
+        // 独立音频推送线程：与 WGC 画面刷新彻底解耦，确保画面完全静止时音频依然 100% 连续无断音
+        let audio_pump_handle = if let Some(mut mixer) = audio_mixer {
+            let enc_clone = Arc::clone(&encoder_arc);
+            let stop_clone = Arc::clone(&stop_flag);
+            let pause_clone = Arc::clone(&paused_flag);
+            Some(
+                thread::Builder::new()
+                    .name("audio-encoder-pump".to_string())
+                    .spawn(move || {
+                        while !stop_clone.load(Ordering::Relaxed) {
+                            thread::sleep(Duration::from_millis(20));
+                            if stop_clone.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if pause_clone.load(Ordering::Relaxed) {
+                                let _ = mixer.drain_pcm();
+                                continue;
+                            }
+                            let pcm = mixer.drain_pcm();
+                            if !pcm.is_empty()
+                                && let Ok(mut guard) = enc_clone.lock()
+                                && let Some(enc) = guard.as_mut()
+                            {
+                                let _ = enc.send_audio_buffer(&pcm, 0);
+                            }
+                        }
+                        mixer.stop();
+                    })
+                    .map_err(|e| format!("Failed to spawn audio pump thread: {e}"))?,
+            )
+        } else {
+            None
+        };
+
         self.session = Some(ActiveSession {
             control,
             shared,
+            audio_pump_handle,
             output_path: config.output_path.clone(),
             width,
             height,
@@ -331,13 +356,7 @@ impl NativeRecorder {
             session.paused_total += pause_start.elapsed();
         }
 
-        // 先停止音频线程，再优雅通知 WGC 结束并 flush MP4 编码器
-        if let Ok(mut guard) = session.shared.audio_mixer.lock()
-            && let Some(ref mut mixer) = *guard
-        {
-            mixer.stop();
-        }
-
+        // 1. 发出停止信号，先优雅汇合独立音频推送线程与 WGC 采集线程
         session.shared.stop_requested.store(true, Ordering::Relaxed);
         let duration_ms = session
             .started_at
@@ -345,9 +364,20 @@ impl NativeRecorder {
             .saturating_sub(session.paused_total)
             .as_millis() as u64;
 
-        // 显式调用 CaptureControl::stop，确保即使屏幕完全静止也能立刻触发 on_closed 完成 finish()
+        if let Some(handle) = session.audio_pump_handle.take() {
+            let _ = handle.join();
+        }
+
         if let Err(e) = session.control.stop() {
             eprintln!("[RecorderWin] CaptureControl::stop warning: {e}");
+        }
+
+        // 2. 所有生产者线程均已退出，安全取出编码器完成 MP4 flush 与写尾
+        if let Ok(mut guard) = session.shared.encoder.lock()
+            && let Some(enc) = guard.take()
+            && let Err(e) = enc.finish()
+        {
+            return Err(format!("Failed to finalize MP4 encoder: {e}"));
         }
 
         let frames = session.shared.frames.load(Ordering::Relaxed);
@@ -395,7 +425,6 @@ fn resolve_monitor(config: &StartConfig) -> Result<Monitor, String> {
         return Ok(m);
     }
 
-    // 尝试解析 Electron screen:X:0 里的 0-based 索引
     if let Some(idx_str) = config.source_id.strip_prefix("screen:")
         && let Some(first) = idx_str.split(':').next()
         && let Ok(zero_based) = first.parse::<usize>()

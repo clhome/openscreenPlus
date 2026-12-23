@@ -98,8 +98,25 @@ class NativeRecorderService {
     timer: NodeJS.Timeout;
   }> = [];
   private readyPromise: Promise<void> | null = null;
+  private idleShutdownTimer: NodeJS.Timeout | null = null;
+
+  private cancelIdleShutdown(): void {
+    if (this.idleShutdownTimer) {
+      clearTimeout(this.idleShutdownTimer);
+      this.idleShutdownTimer = null;
+    }
+  }
+
+  private scheduleIdleShutdown(delayMs = 3000): void {
+    this.cancelIdleShutdown();
+    this.idleShutdownTimer = setTimeout(() => {
+      this.idleShutdownTimer = null;
+      this.shutdown();
+    }, delayMs);
+  }
 
   private ensureProcess(): Promise<void> {
+    this.cancelIdleShutdown();
     if (this.proc && !this.proc.killed && this.readyPromise) {
       return this.readyPromise;
     }
@@ -288,6 +305,8 @@ class NativeRecorderService {
   async stop(): Promise<NativeStopResult> {
     try {
       const ev = await this.sendAndWait({ cmd: 'stop' }, (e) => e.event === 'stopped', 15_000);
+      // 录完后延迟释放空闲 Sidecar 进程，使剪辑阶段原生进程内存占用归零
+      this.scheduleIdleShutdown(3000);
       if (ev.event === 'stopped') {
         return {
           success: true,

@@ -149,6 +149,16 @@ interface EncodedAudioChunk {
   copyTo(destination: BufferSource, options?: any): void;
 }
 
+declare const EncodedAudioChunk: {
+  prototype: EncodedAudioChunk;
+  new (init: {
+    type: 'key' | 'delta';
+    timestamp: number;
+    duration?: number;
+    data: BufferSource;
+  }): EncodedAudioChunk;
+};
+
 interface EncodedAudioChunkMetadata {
   decoderConfig?: {
     codec: string;
