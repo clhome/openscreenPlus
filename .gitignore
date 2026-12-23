@@ -25,5 +25,6 @@ dist-ssr
 release/**
 dist-release/**
 dist-electron/**
+native/recorder/target/**
 
 # npx electron-builder --mac --win

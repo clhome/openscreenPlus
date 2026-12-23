@@ -65,7 +65,7 @@ export default function VideoEditor() {
   const [exportError, setExportError] = useState<string | null>(null);
   const [showExportDialog, setShowExportDialog] = useState(false);
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>('16:9');
-  const [exportQuality, setExportQuality] = useState<ExportQuality>('good');
+  const [exportQuality, setExportQuality] = useState<ExportQuality>('source');
   const [zoomMode, setZoomMode] = useState<ZoomMode>('fixed');
   const [mouseData, setMouseData] = useState<MouseData | null>(null);
 

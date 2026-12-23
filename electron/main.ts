@@ -7,6 +7,7 @@ import path from 'node:path'
 import fs from 'node:fs/promises'
 import { createHudOverlayWindow, createEditorWindow, createSourceSelectorWindow, createCountdownWindow } from './windows'
 import { registerIpcHandlers } from './ipc/handlers'
+import { nativeRecorder } from './nativeRecorder'
 import {
   startExportSession,
   pushFrameWithBackpressure,
@@ -453,6 +454,72 @@ app.whenReady().then(async () => {
     return false;
   });
 
+  // ── 导出：流式分块写盘（避免 4K 导出内存峰值与二次 IPC 拷贝） ───────
+  const activeExportStreams = new Map<string, { handle: Awaited<ReturnType<typeof fs.open>>; filePath: string }>();
+
+  ipcMain.handle('export-stream:open', async (_event, fileName: string) => {
+    try {
+      const safeName = path.basename(fileName || `export_${Date.now()}.mp4`);
+      const tempDir = path.join(app.getPath('temp'), 'openscreenplus-exports');
+      await fs.mkdir(tempDir, { recursive: true });
+      const filePath = path.join(tempDir, safeName);
+      const handle = await fs.open(filePath, 'w+');
+      const streamId = `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      activeExportStreams.set(streamId, { handle, filePath });
+      return { ok: true, streamId, filePath };
+    } catch (err: unknown) {
+      console.error('[ExportStream] 创建流式文件失败:', err);
+      return { ok: false, error: (err as Error).message };
+    }
+  });
+
+  ipcMain.handle(
+    'export-stream:write',
+    async (_event, streamId: string, position: number, data: Uint8Array | ArrayBuffer) => {
+      try {
+        const entry = activeExportStreams.get(streamId);
+        if (!entry) {
+          return { ok: false, error: '导出流句柄不存在或已关闭' };
+        }
+        const buf = data instanceof Uint8Array ? Buffer.from(data.buffer, data.byteOffset, data.byteLength) : Buffer.from(data);
+        await entry.handle.write(buf, 0, buf.byteLength, position);
+        return { ok: true };
+      } catch (err: unknown) {
+        console.error('[ExportStream] 写入分块失败:', err);
+        return { ok: false, error: (err as Error).message };
+      }
+    }
+  );
+
+  ipcMain.handle('export-stream:close', async (_event, streamId: string) => {
+    try {
+      const entry = activeExportStreams.get(streamId);
+      if (!entry) {
+        return { ok: false, error: '导出流句柄不存在' };
+      }
+      activeExportStreams.delete(streamId);
+      await entry.handle.close();
+      return { ok: true, filePath: entry.filePath };
+    } catch (err: unknown) {
+      console.error('[ExportStream] 关闭文件失败:', err);
+      return { ok: false, error: (err as Error).message };
+    }
+  });
+
+  ipcMain.handle('export-stream:abort', async (_event, streamId: string) => {
+    try {
+      const entry = activeExportStreams.get(streamId);
+      if (entry) {
+        activeExportStreams.delete(streamId);
+        await entry.handle.close().catch(() => undefined);
+        await fs.unlink(entry.filePath).catch(() => undefined);
+      }
+      return { ok: true };
+    } catch (err: unknown) {
+      return { ok: false, error: (err as Error).message };
+    }
+  });
+
   // ── 导出：启动 FFmpeg 会话 ────────────────────────────────────
   ipcMain.handle('ffmpeg:start-export', async (_event, options: StartExportOptions) => {
     try {
@@ -550,10 +617,13 @@ app.whenReady().then(async () => {
         return { success: false, cancelled: true };
       }
 
-      // 移动/复制临时文件到目标路径
-      await fs.copyFile(absoluteTempPath, result.filePath);
-      // 删除临时文件
-      await fs.unlink(absoluteTempPath);
+      // 优先同盘瞬时移动，跨盘回退复制并删除临时文件
+      try {
+        await fs.rename(absoluteTempPath, result.filePath);
+      } catch {
+        await fs.copyFile(absoluteTempPath, result.filePath);
+        await fs.unlink(absoluteTempPath).catch(() => undefined);
+      }
 
       return { success: true, path: result.filePath };
     } catch (err: unknown) {
@@ -592,7 +662,8 @@ app.whenReady().then(async () => {
   initAutoUpdater(() => mainWindow)
 })
 
-// 应用退出时注销快捷键
+// 应用退出时注销快捷键并清理原生录屏子进程
 app.on('will-quit', () => {
   globalShortcut.unregisterAll();
+  nativeRecorder.shutdown();
 })

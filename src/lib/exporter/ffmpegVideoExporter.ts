@@ -42,7 +42,7 @@ export interface FfmpegExportResult {
  * 精确 seek 视频到指定时间戳，并等待 seeked 事件（帧已解码）
  */
 function seekTo(video: HTMLVideoElement, time: number): Promise<void> {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve) => {
     const timeout = setTimeout(() => {
       video.removeEventListener('seeked', onSeeked);
       // seek 超时不报错，直接继续（部分格式 seek 较慢）
@@ -79,9 +79,9 @@ function yieldToMain(): Promise<void> {
     if (
       typeof globalThis !== 'undefined' &&
       'scheduler' in globalThis &&
-      typeof (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler?.yield === 'function'
+      typeof (globalThis as unknown as { scheduler?: { yield?: () => Promise<void> } }).scheduler?.yield === 'function'
     ) {
-      (globalThis as { scheduler: { yield: () => Promise<void> } }).scheduler.yield().then(resolve);
+      (globalThis as unknown as { scheduler: { yield: () => Promise<void> } }).scheduler.yield().then(resolve);
     } else {
       const channel = new MessageChannel();
       channel.port1.onmessage = () => resolve();
@@ -228,7 +228,7 @@ export async function exportWithFfmpeg(
         );
 
         // WebGL Y 轴与 Canvas 相反，需要翻转
-        frameBuffer = flipVertically(pixels, canvas.width, canvas.height).buffer;
+        frameBuffer = flipVertically(pixels, canvas.width, canvas.height).buffer as ArrayBuffer;
       }
 
       // Step 4: 通过 IPC 将帧数据推送给主进程 FFmpeg
@@ -275,6 +275,8 @@ export async function exportWithFfmpeg(
     if (wasRunning) {
       pixiApp.ticker.start();
     }
-    unsubscribeDone?.();
+    if (unsubscribeDone) {
+      (unsubscribeDone as () => void)();
+    }
   }
 }

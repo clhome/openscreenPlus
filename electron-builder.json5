@@ -17,6 +17,11 @@
       to: "wallpapers",
       filter: ["**/*"],
     },
+    {
+      from: "native/recorder/target/release",
+      to: "bin",
+      filter: ["openscreen-recorder", "openscreen-recorder.exe"],
+    },
   ],
   win: {
     icon: "icons/icons/win/icon.ico",

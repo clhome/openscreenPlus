@@ -9,16 +9,18 @@ const require = createRequire(import.meta.url);
 
 // 获取 ffmpeg 可执行文件路径（开发环境 vs 打包环境）
 function getFfmpegPath(): string {
-  // ffmpeg-static 返回当前平台的 ffmpeg 路径
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  let ffmpegPath: string = require('ffmpeg-static');
-
-  // 打包后路径在 app.asar.unpacked 目录中
-  if (ffmpegPath.includes('app.asar')) {
-    ffmpegPath = ffmpegPath.replace('app.asar', 'app.asar.unpacked');
+  try {
+    let ffmpegPath: string = require('ffmpeg-static');
+    if (ffmpegPath && ffmpegPath.includes('app.asar')) {
+      ffmpegPath = ffmpegPath.replace('app.asar', 'app.asar.unpacked');
+    }
+    if (ffmpegPath && fs.existsSync(ffmpegPath) && fs.statSync(ffmpegPath).size > 1024 * 1024) {
+      return ffmpegPath;
+    }
+  } catch {
+    // ignore and fall back to system ffmpeg
   }
-
-  return ffmpegPath;
+  return 'ffmpeg';
 }
 
 // 获取当前系统主流显卡类型，用于优化编码
@@ -122,15 +124,23 @@ export function startExportSession(options: StartExportOptions): Promise<string>
       ? ['-i', finalAudioPath]
       : [];
 
-    // 选择编码器
+    // 选择编码器（统一 BT.709 色彩空间与高清晰度预设）
+    const colorArgs = [
+      '-colorspace', 'bt709',
+      '-color_primaries', 'bt709',
+      '-color_trc', 'bt709',
+      '-color_range', 'tv',
+    ];
     let videoCodecArgs: string[];
     if (useHwAccel) {
       const platform = process.platform;
       if (platform === 'darwin') {
         videoCodecArgs = [
-          '-c:v', 'h264_videotoolbox', 
-          '-b:v', '12M', 
-          '-preset', 'fast',
+          '-c:v', 'h264_videotoolbox',
+          '-q:v', '75',
+          '-profile:v', 'high',
+          '-pix_fmt', 'yuv420p',
+          ...colorArgs,
         ];
       } else if (platform === 'win32') {
         const gpu = getGpuType();
@@ -139,53 +149,61 @@ export function startExportSession(options: StartExportOptions): Promise<string>
         if (gpu === 'nvidia') {
           videoCodecArgs = [
             '-c:v', 'h264_nvenc',
-            '-preset', 'p1',
+            '-preset', 'p4',
+            '-tune', 'hq',
             '-rc', 'vbr',
             '-cq', String(crf),
+            '-b:v', '0',
+            '-profile:v', 'high',
             '-pix_fmt', 'yuv420p',
+            ...colorArgs,
           ];
         } else if (gpu === 'amd') {
-          // AMD Radeon 显卡优化
           videoCodecArgs = [
             '-c:v', 'h264_amf',
             '-rc', 'cqp',
             '-qp_i', String(crf),
             '-qp_p', String(crf),
-            '-quality', 'speed',
+            '-quality', 'balanced',
+            '-profile:v', 'high',
             '-pix_fmt', 'yuv420p',
+            ...colorArgs,
           ];
         } else if (gpu === 'intel') {
-          // Intel QSV 优化
           videoCodecArgs = [
             '-c:v', 'h264_qsv',
-            '-preset', 'veryfast',
+            '-preset', 'medium',
             '-global_quality', String(crf),
+            '-profile:v', 'high',
             '-pix_fmt', 'nv12',
+            ...colorArgs,
           ];
         } else {
-          // 无显卡支持时回退到 CPU ultrafast
           videoCodecArgs = [
             '-c:v', 'libx264',
             '-crf', String(crf),
-            '-preset', 'ultrafast',
-            '-tune', 'zerolatency',
+            '-preset', 'medium',
+            '-profile:v', 'high',
             '-pix_fmt', 'yuv420p',
+            ...colorArgs,
           ];
         }
       } else {
         videoCodecArgs = [
-          '-c:v', 'h264_vaapi', 
-          '-vf', 'format=nv12,hwupload', 
-          '-b:v', '12M'
+          '-c:v', 'h264_vaapi',
+          '-vf', 'format=nv12,hwupload',
+          '-qp', String(crf),
+          ...colorArgs,
         ];
       }
     } else {
       videoCodecArgs = [
         '-c:v', 'libx264',
         '-crf', String(crf),
-        '-preset', 'ultrafast',
-        '-tune', 'zerolatency',
+        '-preset', 'medium',
+        '-profile:v', 'high',
         '-pix_fmt', 'yuv420p',
+        ...colorArgs,
       ];
     }
 
@@ -434,36 +452,35 @@ export function fastExport(options: FastExportOptions): Promise<{ success: boole
     const videoW = width - padding * 2;
     const videoH = height - padding * 2;
 
-    // 构建 FFmpeg 滤镜图
-    // 1. 将源视频缩放到目标区域，保持宽高比，然后居中放置在彩色背景上
+    // 构建 FFmpeg 滤镜图（Lanczos 高精度缩放 + BT.709 色彩空间，保障文字锐利度）
     const filterComplex = [
-      // 缩放视频到目标尺寸，保持比例，添加黑边填充
-      `[0:v]scale=${videoW}:${videoH}:force_original_aspect_ratio=decrease,` +
-      `pad=${videoW}:${videoH}:(ow-iw)/2:(oh-ih)/2:color=black,` +
+      `[0:v]scale=${videoW}:${videoH}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd+full_chroma_int,` +
+      `pad=${videoW}:${videoH}:(ow-iw)/2:(oh-ih)/2:color=${background},` +
       `fps=${fps}[scaled]`,
-      // 创建背景色画布
       `color=c=${background}:s=${width}x${height}:r=${fps}[bg]`,
-      // 将视频叠加到背景中央
       `[bg][scaled]overlay=${padding}:${padding}:shortest=1[out]`
     ].join(';');
 
-    // 构建 trim 参数（如果有剪辑区域）
-    const inputArgs: string[] = [];
-    
-    // 如果有剪辑，用 select filter。简单起见先不处理复杂剪辑，
-    // 直接让主流程处理 trim，这里先做完整导出
-    inputArgs.push('-i', finalInputPath);
+    const inputArgs: string[] = ['-i', finalInputPath];
 
-    // 选择编码器
+    const fastColorArgs = [
+      '-colorspace', 'bt709',
+      '-color_primaries', 'bt709',
+      '-color_trc', 'bt709',
+      '-color_range', 'tv',
+    ];
+
     let encoderArgs: string[];
-    if (gpu === 'nvidia') {
-      encoderArgs = ['-c:v', 'h264_nvenc', '-preset', 'p1', '-rc', 'vbr', '-cq', String(crf), '-pix_fmt', 'yuv420p'];
+    if (process.platform === 'darwin') {
+      encoderArgs = ['-c:v', 'h264_videotoolbox', '-q:v', '75', '-profile:v', 'high', '-pix_fmt', 'yuv420p', ...fastColorArgs];
+    } else if (gpu === 'nvidia') {
+      encoderArgs = ['-c:v', 'h264_nvenc', '-preset', 'p4', '-tune', 'hq', '-rc', 'vbr', '-cq', String(crf), '-b:v', '0', '-profile:v', 'high', '-pix_fmt', 'yuv420p', ...fastColorArgs];
     } else if (gpu === 'amd') {
-      encoderArgs = ['-c:v', 'h264_amf', '-rc', 'cqp', '-qp_i', String(crf), '-qp_p', String(crf), '-quality', 'speed', '-pix_fmt', 'yuv420p'];
+      encoderArgs = ['-c:v', 'h264_amf', '-rc', 'cqp', '-qp_i', String(crf), '-qp_p', String(crf), '-quality', 'balanced', '-profile:v', 'high', '-pix_fmt', 'yuv420p', ...fastColorArgs];
     } else if (gpu === 'intel') {
-      encoderArgs = ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', String(crf), '-pix_fmt', 'nv12'];
+      encoderArgs = ['-c:v', 'h264_qsv', '-preset', 'medium', '-global_quality', String(crf), '-profile:v', 'high', '-pix_fmt', 'nv12', ...fastColorArgs];
     } else {
-      encoderArgs = ['-c:v', 'libx264', '-crf', String(crf), '-preset', 'ultrafast', '-tune', 'zerolatency', '-pix_fmt', 'yuv420p'];
+      encoderArgs = ['-c:v', 'libx264', '-crf', String(crf), '-preset', 'medium', '-profile:v', 'high', '-pix_fmt', 'yuv420p', ...fastColorArgs];
     }
 
     const ffmpegArgs = [

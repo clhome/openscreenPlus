@@ -90,6 +90,40 @@ interface Window {
         callback: (result: { success: boolean; outputPath?: string; error?: string }) => void
       ) => () => void;
     };
+    exportStream?: {
+      open: (fileName: string) => Promise<{ ok: boolean; streamId?: string; filePath?: string; error?: string }>;
+      write: (streamId: string, position: number, data: Uint8Array | ArrayBuffer) => Promise<{ ok: boolean; error?: string }>;
+      close: (streamId: string) => Promise<{ ok: boolean; filePath?: string; error?: string }>;
+      abort: (streamId: string) => Promise<{ ok: boolean; error?: string }>;
+    };
+    nativeRecorder?: {
+      check: () => Promise<{ available: boolean; platform?: string; capabilities?: string[] }>;
+      start: (options: {
+        audioMode?: 'none' | 'system' | 'mic' | 'both';
+        fps?: number;
+        codec?: 'h264' | 'hevc';
+        captureCursor?: boolean;
+      }) => Promise<{
+        success: boolean;
+        outputPath?: string;
+        width?: number;
+        height?: number;
+        fps?: number;
+        bitrate?: number;
+        error?: string;
+      }>;
+      pause: () => Promise<{ success: boolean; error?: string }>;
+      resume: () => Promise<{ success: boolean; error?: string }>;
+      stop: () => Promise<{
+        success: boolean;
+        outputPath?: string;
+        width?: number;
+        height?: number;
+        durationMs?: number;
+        frames?: number;
+        error?: string;
+      }>;
+    };
   }
 }
 

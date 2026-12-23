@@ -3,17 +3,32 @@ import {
   Output,
   Mp4OutputFormat,
   BufferTarget,
+  StreamTarget,
   EncodedVideoPacketSource,
   EncodedAudioPacketSource,
-  EncodedPacket
+  EncodedPacket,
+  type StreamTargetChunk,
 } from 'mediabunny';
 
+export interface MuxerFinalizeResult {
+  blob?: Blob;
+  filePath?: string;
+}
+
+/**
+ * MP4 混流器：
+ * - 在 Electron 环境下优先使用 StreamTarget 分块流式写盘（每块 4MB），
+ *   彻底消除 4K 长视频导出时的内存峰值与二次 IPC 拷贝。
+ * - 在纯浏览器环境下自动回退到 BufferTarget。
+ */
 export class VideoMuxer {
   private output: Output | null = null;
   private videoSource: EncodedVideoPacketSource | null = null;
   private audioSource: EncodedAudioPacketSource | null = null;
   private hasAudio: boolean;
-  private target: BufferTarget | null = null;
+  private bufferTarget: BufferTarget | null = null;
+  private streamId: string | null = null;
+  private streamFilePath: string | null = null;
   private config: ExportConfig;
 
   constructor(config: ExportConfig, hasAudio = false) {
@@ -22,29 +37,72 @@ export class VideoMuxer {
   }
 
   async initialize(): Promise<void> {
-    // Create the buffer target
-    this.target = new BufferTarget();
+    const useStreaming = Boolean(window.electronAPI?.exportStream);
 
-    this.output = new Output({
-      format: new Mp4OutputFormat({
-        fastStart: 'in-memory',
-      }),
-      target: this.target,
-    });
+    if (useStreaming && window.electronAPI?.exportStream) {
+      const openRes = await window.electronAPI.exportStream.open(`export_${Date.now()}.mp4`);
+      if (!openRes.ok || !openRes.streamId || !openRes.filePath) {
+        throw new Error(openRes.error || '无法创建流式导出文件');
+      }
 
-    // Create video source - codec will be deduced from metadata
-    this.videoSource = new EncodedVideoPacketSource('avc');
+      this.streamId = openRes.streamId;
+      this.streamFilePath = openRes.filePath;
+      const activeStreamId = openRes.streamId;
+
+      const writable = new WritableStream<StreamTargetChunk>({
+        write: async (chunk) => {
+          const payload =
+            chunk.data.byteOffset === 0 && chunk.data.byteLength === chunk.data.buffer.byteLength
+              ? chunk.data
+              : chunk.data.slice();
+          const res = await window.electronAPI.exportStream.write(activeStreamId, chunk.position, payload);
+          if (!res.ok) {
+            throw new Error(res.error || '流式写入导出文件失败');
+          }
+        },
+        close: async () => {
+          // 关闭句柄交由 finalize 统一处理，确保顺序可靠
+        },
+        abort: async () => {
+          await window.electronAPI.exportStream.abort(activeStreamId);
+        },
+      });
+
+      const streamTarget = new StreamTarget(writable, {
+        chunked: true,
+        chunkSize: 4 * 1024 * 1024, // 4 MiB 分块，兼顾 IPC 吞吐与低内存
+      });
+
+      this.output = new Output({
+        format: new Mp4OutputFormat({
+          fastStart: false,
+        }),
+        target: streamTarget,
+      });
+    } else {
+      this.bufferTarget = new BufferTarget();
+      this.output = new Output({
+        format: new Mp4OutputFormat({
+          fastStart: 'in-memory',
+        }),
+        target: this.bufferTarget,
+      });
+    }
+
+    const codecName = this.config.codec?.startsWith('hev1') || this.config.codec?.startsWith('hvc1')
+      ? 'hevc'
+      : 'avc';
+
+    this.videoSource = new EncodedVideoPacketSource(codecName);
     this.output.addVideoTrack(this.videoSource, {
       frameRate: this.config.frameRate,
     });
 
-    // Create audio source if needed (AAC for MP4 container)
     if (this.hasAudio) {
       this.audioSource = new EncodedAudioPacketSource('aac');
       this.output.addAudioTrack(this.audioSource);
     }
 
-    // Start the output to begin accepting media data
     await this.output.start();
   }
 
@@ -53,10 +111,7 @@ export class VideoMuxer {
       throw new Error('Muxer not initialized');
     }
 
-    // Convert WebCodecs chunk to Mediabunny packet
     const packet = EncodedPacket.fromEncodedChunk(chunk);
-
-    // Add metadata with the first chunk
     await this.videoSource.add(packet, meta);
   }
 
@@ -65,21 +120,12 @@ export class VideoMuxer {
       throw new Error('Audio not configured for this muxer');
     }
 
-    // Convert WebCodecs chunk to Mediabunny packet
     const packet = EncodedPacket.fromEncodedChunk(chunk);
-
-    // Add metadata with the first chunk
     await this.audioSource.add(packet, meta);
   }
 
-  /**
-   * 添加音频块并调整时间戳（用于加速导出）
-   * @param chunk 原始音频块
-   * @param meta 元数据
-   * @param playbackSpeed 播放速度（例如 2.0 表示 2 倍速）
-   */
   async addAudioChunkWithAdjustedTimestamp(
-    chunk: EncodedAudioChunk, 
+    chunk: EncodedAudioChunk,
     meta: EncodedAudioChunkMetadata | undefined,
     playbackSpeed: number
   ): Promise<void> {
@@ -87,17 +133,12 @@ export class VideoMuxer {
       throw new Error('Audio not configured for this muxer');
     }
 
-    // 计算调整后的时间戳和持续时间（转换为秒）
-    const adjustedTimestamp = chunk.timestamp / playbackSpeed / 1_000_000; // 秒
-    const adjustedDuration = chunk.duration 
-      ? (chunk.duration / playbackSpeed / 1_000_000) 
-      : 0; // 秒
-    
-    // 复制原始数据
+    const adjustedTimestamp = chunk.timestamp / playbackSpeed / 1_000_000;
+    const adjustedDuration = chunk.duration ? chunk.duration / playbackSpeed / 1_000_000 : 0;
+
     const buffer = new Uint8Array(chunk.byteLength);
     chunk.copyTo(buffer);
-    
-    // 创建新的 EncodedPacket 并使用调整后的时间戳
+
     const packet = new EncodedPacket(
       buffer,
       chunk.type === 'key' ? 'key' : 'delta',
@@ -105,22 +146,42 @@ export class VideoMuxer {
       adjustedDuration
     );
 
-    // 添加到音频源
     await this.audioSource.add(packet, meta);
   }
 
-  async finalize(): Promise<Blob> {
-    if (!this.output || !this.target) {
+  async finalize(): Promise<MuxerFinalizeResult> {
+    if (!this.output) {
       throw new Error('Muxer not initialized');
     }
 
     await this.output.finalize();
-    const buffer = this.target.buffer;
 
-    if (!buffer) {
+    if (this.streamId && window.electronAPI?.exportStream) {
+      const closeRes = await window.electronAPI.exportStream.close(this.streamId);
+      const filePath = closeRes.filePath || this.streamFilePath || undefined;
+      this.streamId = null;
+      this.streamFilePath = null;
+      if (!closeRes.ok || !filePath) {
+        throw new Error(closeRes.error || '关闭流式导出文件失败');
+      }
+      return { filePath };
+    }
+
+    if (!this.bufferTarget?.buffer) {
       throw new Error('Failed to finalize output');
     }
 
-    return new Blob([buffer], { type: 'video/mp4' });
+    return {
+      blob: new Blob([this.bufferTarget.buffer], { type: 'video/mp4' }),
+    };
+  }
+
+  async abort(): Promise<void> {
+    if (this.streamId && window.electronAPI?.exportStream) {
+      const id = this.streamId;
+      this.streamId = null;
+      this.streamFilePath = null;
+      await window.electronAPI.exportStream.abort(id).catch(() => undefined);
+    }
   }
 }

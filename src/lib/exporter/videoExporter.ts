@@ -1,17 +1,17 @@
-import type { ExportConfig, ExportProgress, ExportResult } from "./types";
-import { VideoFileDecoder } from "./videoDecoder";
-import { FrameRenderer } from "./frameRenderer";
-import { VideoMuxer } from "./muxer";
-import { AudioExtractor } from "./audioExtractor";
-import { MP4Demuxer } from "./mp4Demuxer";
+import type { ExportConfig, ExportProgress, ExportResult } from './types';
+import { VideoFileDecoder } from './videoDecoder';
+import { FrameRenderer } from './frameRenderer';
+import { VideoMuxer } from './muxer';
+import { AudioExtractor } from './audioExtractor';
+import { MP4Demuxer } from './mp4Demuxer';
 import type {
   ZoomRegion,
   CropRegion,
   TrimRegion,
   AnnotationRegion,
-} from "@/components/video-editor/types";
+} from '@/components/video-editor/types';
 
-interface VideoExporterConfig extends ExportConfig {
+export interface VideoExporterConfig extends ExportConfig {
   videoUrl: string;
   wallpaper: string;
   zoomRegions: ZoomRegion[];
@@ -30,6 +30,13 @@ interface VideoExporterConfig extends ExportConfig {
   onProgress?: (progress: ExportProgress) => void;
 }
 
+const BT709_COLOR_SPACE: VideoColorSpaceInit = {
+  primaries: 'bt709',
+  transfer: 'bt709',
+  matrix: 'bt709',
+  fullRange: false,
+};
+
 export class VideoExporter {
   private config: VideoExporterConfig;
   private decoder: VideoFileDecoder | null = null;
@@ -39,7 +46,7 @@ export class VideoExporter {
   private audioExtractor: AudioExtractor | null = null;
   private cancelled = false;
   private encodeQueue = 0;
-  private readonly MAX_ENCODE_QUEUE = 60;
+  private readonly MAX_ENCODE_QUEUE = 48;
   private videoDescription: Uint8Array | undefined;
   private videoColorSpace: VideoColorSpaceInit | undefined;
   private muxingPromises: Promise<void>[] = [];
@@ -47,10 +54,7 @@ export class VideoExporter {
   private hasAudio = false;
   private videoElement: HTMLVideoElement | null = null;
   private audioChunks: { chunk: EncodedAudioChunk; meta?: EncodedAudioChunkMetadata }[] = [];
-  
-  // 导出加速倍数：2.0 表示 2 倍速导出
-  // 音频时间戳会相应调整以保持同步
-  private readonly PLAYBACK_SPEED = 2.0;
+  private activeCodec = 'avc1.640033';
 
   constructor(config: VideoExporterConfig) {
     this.config = config;
@@ -61,12 +65,61 @@ export class VideoExporter {
     const totalTrimDuration = trimRegions.reduce((sum, region) => {
       const start = Math.max(0, region.startMs);
       const end = Math.min(totalDuration * 1000, region.endMs);
-      if (end > start) {
-        return sum + (end - start) / 1000;
-      }
-      return sum;
+      return end > start ? sum + (end - start) / 1000 : sum;
     }, 0);
     return Math.max(0, totalDuration - totalTrimDuration);
+  }
+
+  private computeKeptSegments(totalDuration: number): Array<{ start: number; end: number }> {
+    const trimRegions = this.config.trimRegions || [];
+    const sortedTrims = [...trimRegions].sort((a, b) => a.startMs - b.startMs);
+    const segments: Array<{ start: number; end: number }> = [];
+
+    let currentPosMs = 0;
+    for (const trim of sortedTrims) {
+      if (trim.startMs > currentPosMs) {
+        segments.push({ start: currentPosMs / 1000, end: trim.startMs / 1000 });
+      }
+      currentPosMs = Math.max(currentPosMs, trim.endMs);
+    }
+    if (currentPosMs < totalDuration * 1000) {
+      segments.push({ start: currentPosMs / 1000, end: totalDuration });
+    }
+    if (segments.length === 0 && sortedTrims.length === 0) {
+      segments.push({ start: 0, end: totalDuration });
+    }
+    return segments;
+  }
+
+  /**
+   * 仅当没有任何需要 GPU 特效合成的元素时（无 Zoom/标注/剪辑/裁剪/圆角/阴影/壁纸图/模糊），
+   * 才允许走纯 FFmpeg 直通快速路径，确保视觉效果 100% 与编辑器一致。
+   */
+  private canUsePureFfmpegFastPath(): boolean {
+    if (!window.electronAPI?.ffmpegExport) return false;
+    const hasZoom = Boolean(this.config.zoomRegions && this.config.zoomRegions.length > 0);
+    const hasAnnotations = Boolean(this.config.annotationRegions && this.config.annotationRegions.length > 0);
+    const hasTrims = Boolean(this.config.trimRegions && this.config.trimRegions.length > 0);
+    const hasBorderRadius = (this.config.borderRadius ?? 0) > 0;
+    const hasShadow = this.config.showShadow && this.config.shadowIntensity > 0;
+    const hasBlur = Boolean(this.config.showBlur);
+    const hasCrop =
+      this.config.cropRegion.x > 0.001 ||
+      this.config.cropRegion.y > 0.001 ||
+      this.config.cropRegion.width < 0.999 ||
+      this.config.cropRegion.height < 0.999;
+    const isSolidColorWallpaper = this.config.wallpaper.startsWith('#');
+
+    return (
+      !hasZoom &&
+      !hasAnnotations &&
+      !hasTrims &&
+      !hasBorderRadius &&
+      !hasShadow &&
+      !hasBlur &&
+      !hasCrop &&
+      isSolidColorWallpaper
+    );
   }
 
   async export(): Promise<ExportResult> {
@@ -74,16 +127,15 @@ export class VideoExporter {
       this.cleanup();
       this.cancelled = false;
 
-      // 0. 检查是否可以使用 FFmpeg 高速导出
-      if (window.electronAPI?.ffmpegExport) {
-        return await this.exportWithFfmpeg();
+      if (this.canUsePureFfmpegFastPath()) {
+        return await this.exportFastPath();
       }
 
-      // 1. 初始化
+      // 1. 加载视频元信息与单 Pass GPU 帧渲染器
       this.decoder = new VideoFileDecoder();
       const videoInfo = await this.decoder.loadVideo(this.config.videoUrl);
       this.videoElement = this.decoder.getVideoElement();
-      if (!this.videoElement) throw new Error("Video element not available");
+      if (!this.videoElement) throw new Error('Video element not available');
 
       this.renderer = new FrameRenderer({
         width: this.config.width,
@@ -102,112 +154,23 @@ export class VideoExporter {
         annotationRegions: this.config.annotationRegions,
         previewWidth: this.config.previewWidth,
         previewHeight: this.config.previewHeight,
+        sharpenEnabled: true,
       });
       await this.renderer.initialize();
 
-      await this.initializeEncoder();
+      const segments = this.computeKeptSegments(videoInfo.duration);
 
-      this.audioExtractor = new AudioExtractor({
-        videoUrl: this.config.videoUrl,
-        trimRegions: this.config.trimRegions?.map((t) => ({
-          startMs: t.startMs,
-          endMs: t.endMs,
-        })),
-      });
-      console.log('[VideoExporter] Starting audio decode...');
-      this.hasAudio = await this.audioExtractor.decode();
-      console.log('[VideoExporter] Audio decode result:', this.hasAudio);
-
-      this.muxer = new VideoMuxer(this.config, this.hasAudio);
-      await this.muxer.initialize();
-
-      // 2. 准备导出参数
-      const effectiveDuration = this.getEffectiveDuration(videoInfo.duration);
-      const totalFrames = Math.ceil(effectiveDuration * this.config.frameRate);
-      const frameDuration = 1_000_000 / this.config.frameRate;
-
-      this.videoElement.muted = true;
-      this.videoElement.loop = false;
-
-      const startTime = performance.now();
-      let processedFrames = 0;
-
-      // 3. 计算片段 (Trim Support)
-      const trimRegions = this.config.trimRegions || [];
-      const sortedTrims = [...trimRegions].sort(
-        (a, b) => a.startMs - b.startMs,
-      );
-
-      const segments: { start: number; end: number }[] = [];
-      let currentPos = 0;
-      for (const trim of sortedTrims) {
-        if (trim.startMs > currentPos) {
-          segments.push({ start: currentPos / 1000, end: trim.startMs / 1000 });
-        }
-        currentPos = trim.endMs;
-      }
-      if (currentPos < videoInfo.duration * 1000) {
-        segments.push({ start: currentPos / 1000, end: videoInfo.duration });
-      }
-      if (segments.length === 0 && (!trimRegions || trimRegions.length === 0)) {
-        segments.push({ start: 0, end: videoInfo.duration });
+      // 2. 优先走全硬件零拷贝 WebCodecs 管线（MP4Demuxer -> VideoDecoder -> GPU FrameRenderer -> VideoEncoder -> StreamMuxer）
+      const isMp4Source = this.config.videoUrl.toLowerCase().includes('.mp4');
+      if ('VideoDecoder' in window && 'VideoEncoder' in window && isMp4Source) {
+        return await this.exportWithWebCodecsDemux(segments);
       }
 
-      // 3.5 预先编码音频 (如果存在)
-      if (this.hasAudio && this.audioExtractor) {
-        this.audioChunks = await this.audioExtractor.getAllEncodedChunks();
-        console.log('[VideoExporter] Audio chunks extracted:', this.audioChunks.length);
-      }
-
-      // 4. 使用播放模式导出
-      for (const segment of segments) {
-        if (this.cancelled) break;
-
-        await this.recordSegmentWithPlayback(
-          this.videoElement,
-          segment.start,
-          segment.end,
-          frameDuration,
-          totalFrames,
-          startTime,
-          () => processedFrames++,
-        );
-      }
-
-      if (this.cancelled) {
-        return { success: false, error: "Export cancelled" };
-      }
-
-      if (this.encoder && this.encoder.state === "configured") {
-        await this.encoder.flush();
-      }
-
-      // 写入剩余的所有音频 (如果有)
-      if (this.audioChunks.length > 0 && this.muxer) {
-        console.log('[VideoExporter] Writing remaining audio chunks:', this.audioChunks.length);
-        for (const { chunk, meta } of this.audioChunks) {
-           // 剩余音频也需要调整时间戳
-           await this.muxer.addAudioChunkWithAdjustedTimestamp(chunk, meta, this.PLAYBACK_SPEED);
-        }
-        this.audioChunks = [];
-      }
-
-      await Promise.all(this.muxingPromises);
-      const blob = await this.muxer!.finalize();
-
-      // 导出完成后发送 100% 进度
-      if (this.config.onProgress) {
-        this.config.onProgress({
-          currentFrame: totalFrames,
-          totalFrames: totalFrames,
-          percentage: 100,
-          estimatedTimeRemaining: 0,
-        });
-      }
-
-      return { success: true, blob };
+      // 3. 非 MP4 源（例如历史 WebM 文件）：仍走 GPU FrameRenderer + WebCodecs VideoEncoder + StreamMuxer
+      return await this.exportWithPlaybackWebCodecs(videoInfo.duration, segments);
     } catch (error) {
-      console.error("Export error:", error);
+      console.error('[VideoExporter] Export error:', error);
+      await this.muxer?.abort();
       return { success: false, error: String(error) };
     } finally {
       this.cleanup();
@@ -215,242 +178,512 @@ export class VideoExporter {
   }
 
   /**
-   * 使用视频正常播放的方式导出，而不是快速 seek
-   * 这样可以保证每帧都是完整解码的，避免 WGC 错误
+   * 极速 GPU 管线：MP4Demuxer -> 硬件 VideoDecoder -> 单 Pass WebGL FrameRenderer -> 硬件 VideoEncoder -> 流式写盘
    */
+  private async exportWithWebCodecsDemux(
+    segments: Array<{ start: number; end: number }>
+  ): Promise<ExportResult> {
+    const configFrameRate = this.config.frameRate;
+    const totalDuration = segments.reduce((acc, seg) => acc + (seg.end - seg.start), 0);
+    const totalFrames = Math.max(1, Math.ceil(totalDuration * configFrameRate));
+    let processedFrames = 0;
+    const startTimeMs = performance.now();
+
+    await this.initializeEncoder();
+
+    this.audioExtractor = new AudioExtractor({
+      videoUrl: this.config.videoUrl,
+      trimRegions: this.config.trimRegions?.map((t) => ({ startMs: t.startMs, endMs: t.endMs })),
+    });
+    this.hasAudio = await this.audioExtractor.decode();
+
+    this.muxer = new VideoMuxer({ ...this.config, codec: this.activeCodec }, this.hasAudio);
+    await this.muxer.initialize();
+
+    if (this.hasAudio) {
+      this.audioChunks = await this.audioExtractor.getAllEncodedChunks();
+    }
+
+    return await new Promise<ExportResult>((resolve, reject) => {
+      let decoder: VideoDecoder | null = null;
+      let isDecoderFlushed = false;
+      const pendingFrames: VideoFrame[] = [];
+      let wakePump: (() => void) | null = null;
+
+      const notifyPump = () => {
+        if (wakePump) {
+          const fn = wakePump;
+          wakePump = null;
+          fn();
+        }
+      };
+
+      const finishExport = async () => {
+        try {
+          if (this.encoder && this.encoder.state === 'configured') {
+            await this.encoder.flush();
+            this.encoder.close();
+          }
+
+          if (this.audioChunks.length > 0 && this.muxer) {
+            for (const { chunk, meta } of this.audioChunks) {
+              await this.muxer.addAudioChunk(chunk, meta);
+            }
+            this.audioChunks = [];
+          }
+
+          await Promise.all(this.muxingPromises);
+          const muxResult = await this.muxer!.finalize();
+
+          this.config.onProgress?.({
+            currentFrame: totalFrames,
+            totalFrames,
+            percentage: 100,
+            estimatedTimeRemaining: 0,
+          });
+
+          resolve({
+            success: true,
+            blob: muxResult.blob,
+            filePath: muxResult.filePath,
+          });
+        } catch (e) {
+          await this.muxer?.abort();
+          reject(e);
+        }
+      };
+
+      const framePump = async () => {
+        try {
+          while (!this.cancelled) {
+            if (pendingFrames.length === 0) {
+              if (isDecoderFlushed) break;
+              await new Promise<void>((r) => {
+                wakePump = r;
+              });
+              continue;
+            }
+
+            const frame = pendingFrames.shift()!;
+            const frameTime = frame.timestamp / 1_000_000;
+
+            let inSegment = false;
+            let mappedTime = 0;
+            let cumTime = 0;
+            for (const seg of segments) {
+              if (frameTime >= seg.start - 0.02 && frameTime <= seg.end + 0.02) {
+                inSegment = true;
+                mappedTime = cumTime + Math.max(0, frameTime - seg.start);
+                break;
+              }
+              cumTime += seg.end - seg.start;
+            }
+
+            if (inSegment && this.renderer && this.encoder) {
+              try {
+                await this.renderer.renderFrame(frame, mappedTime * 1_000_000);
+                const expectedFrames = Math.floor(mappedTime * configFrameRate) + 1;
+                const framesToPush = expectedFrames - processedFrames;
+
+                if (framesToPush > 0) {
+                  const canvas = this.renderer.getCanvas();
+                  const keyFrameInterval = Math.max(30, configFrameRate * 2);
+
+                  for (let i = 0; i < framesToPush; i++) {
+                    while (this.encodeQueue > this.MAX_ENCODE_QUEUE && !this.cancelled) {
+                      await new Promise((r) => setTimeout(r, 1));
+                    }
+                    if (this.cancelled) break;
+
+                    const targetTs = Math.round((processedFrames * 1_000_000) / configFrameRate);
+                    const frameDur = Math.round(1_000_000 / configFrameRate);
+                    const exportFrame = new VideoFrame(canvas, {
+                      timestamp: targetTs,
+                      duration: frameDur,
+                    });
+
+                    this.encodeQueue++;
+                    this.encoder.encode(exportFrame, {
+                      keyFrame: processedFrames % keyFrameInterval === 0,
+                    });
+                    exportFrame.close();
+
+                    processedFrames++;
+                    this.chunkCount++;
+
+                    if (this.config.onProgress && processedFrames % 10 === 0) {
+                      const elapsedSec = Math.max(0.001, (performance.now() - startTimeMs) / 1000);
+                      const fps = processedFrames / elapsedSec;
+                      const remaining = Math.max(0, (totalFrames - processedFrames) / Math.max(1, fps));
+                      this.config.onProgress({
+                        currentFrame: processedFrames,
+                        totalFrames,
+                        percentage: Math.min(99, Math.round((processedFrames / totalFrames) * 100)),
+                        estimatedTimeRemaining: Math.ceil(remaining),
+                      });
+                    }
+                  }
+                }
+              } catch (e) {
+                console.error('[VideoExporter] Frame render/encode error:', e);
+              }
+            }
+            frame.close();
+          }
+
+          if (this.cancelled) {
+            for (const f of pendingFrames) f.close();
+            pendingFrames.length = 0;
+            await this.muxer?.abort();
+            resolve({ success: false, error: 'Export cancelled' });
+            return;
+          }
+
+          await finishExport();
+        } catch (err) {
+          for (const f of pendingFrames) f.close();
+          pendingFrames.length = 0;
+          reject(err);
+        }
+      };
+
+      void framePump();
+
+      decoder = new VideoDecoder({
+        output: (frame) => {
+          if (this.cancelled) {
+            frame.close();
+            notifyPump();
+            return;
+          }
+          pendingFrames.push(frame);
+          notifyPump();
+        },
+        error: (e) => {
+          console.error('[VideoExporter] VideoDecoder error:', e);
+          reject(e);
+        },
+      });
+
+      new MP4Demuxer(this.config.videoUrl, {
+        onConfig: (config) => {
+          if (decoder && decoder.state === 'unconfigured') {
+            decoder.configure({ ...config, hardwareAcceleration: 'prefer-hardware' });
+          }
+        },
+        onChunk: (chunk) => {
+          if (decoder && decoder.state === 'configured' && !this.cancelled) {
+            decoder.decode(chunk);
+          }
+        },
+        onDone: () => {
+          if (decoder && decoder.state === 'configured') {
+            decoder
+              .flush()
+              .then(() => {
+                isDecoderFlushed = true;
+                notifyPump();
+              })
+              .catch((e) => reject(e));
+          } else {
+            isDecoderFlushed = true;
+            notifyPump();
+          }
+        },
+        getDecodeQueueSize: () => (decoder ? decoder.decodeQueueSize : 0) + pendingFrames.length,
+      });
+    });
+  }
+
+  /**
+   * 兼容路径（非 MP4 源，如旧 WebM）：使用 GPU FrameRenderer + WebCodecs VideoEncoder + 流式写盘
+   */
+  private async exportWithPlaybackWebCodecs(
+    videoDuration: number,
+    segments: Array<{ start: number; end: number }>
+  ): Promise<ExportResult> {
+    if (!this.videoElement || !this.renderer) {
+      throw new Error('Video element or renderer not initialized');
+    }
+
+    await this.initializeEncoder();
+
+    this.audioExtractor = new AudioExtractor({
+      videoUrl: this.config.videoUrl,
+      trimRegions: this.config.trimRegions?.map((t) => ({ startMs: t.startMs, endMs: t.endMs })),
+    });
+    this.hasAudio = await this.audioExtractor.decode();
+
+    this.muxer = new VideoMuxer({ ...this.config, codec: this.activeCodec }, this.hasAudio);
+    await this.muxer.initialize();
+
+    if (this.hasAudio) {
+      this.audioChunks = await this.audioExtractor.getAllEncodedChunks();
+    }
+
+    const effectiveDuration = this.getEffectiveDuration(videoDuration);
+    const totalFrames = Math.max(1, Math.ceil(effectiveDuration * this.config.frameRate));
+    const frameDuration = Math.round(1_000_000 / this.config.frameRate);
+    const startTimeMs = performance.now();
+
+    this.videoElement.muted = true;
+    this.videoElement.loop = false;
+
+    for (const segment of segments) {
+      if (this.cancelled) break;
+      await this.recordSegmentWithPlayback(
+        this.videoElement,
+        segment.start,
+        segment.end,
+        frameDuration,
+        totalFrames,
+        startTimeMs
+      );
+    }
+
+    if (this.cancelled) {
+      await this.muxer.abort();
+      return { success: false, error: 'Export cancelled' };
+    }
+
+    if (this.encoder && this.encoder.state === 'configured') {
+      await this.encoder.flush();
+    }
+
+    if (this.audioChunks.length > 0 && this.muxer) {
+      for (const { chunk, meta } of this.audioChunks) {
+        await this.muxer.addAudioChunk(chunk, meta);
+      }
+      this.audioChunks = [];
+    }
+
+    await Promise.all(this.muxingPromises);
+    const muxResult = await this.muxer.finalize();
+
+    this.config.onProgress?.({
+      currentFrame: totalFrames,
+      totalFrames,
+      percentage: 100,
+      estimatedTimeRemaining: 0,
+    });
+
+    return {
+      success: true,
+      blob: muxResult.blob,
+      filePath: muxResult.filePath,
+    };
+  }
+
   private async recordSegmentWithPlayback(
     video: HTMLVideoElement,
     startTime: number,
     endTime: number,
     frameDuration: number,
     totalFrames: number,
-    globalStartTime: number,
-    onFrameProcessed: () => void,
+    globalStartTime: number
   ): Promise<void> {
     const targetFrameInterval = 1 / this.config.frameRate;
-    
-    // 使用加速播放提高导出速度
-    video.playbackRate = this.PLAYBACK_SPEED;
-    
-    // Seek 到起始位置
+    video.playbackRate = 2.0;
+
     video.currentTime = startTime;
     await new Promise<void>((resolve) => {
       const onSeeked = () => {
-        video.removeEventListener("seeked", onSeeked);
+        video.removeEventListener('seeked', onSeeked);
         resolve();
       };
-      video.addEventListener("seeked", onSeeked, { once: true });
+      video.addEventListener('seeked', onSeeked, { once: true });
     });
-    
-    // 开始播放
-    await video.play().catch((e) => console.error("Play failed:", e));
-    
+
+    await video.play().catch((e) => console.error('Play failed:', e));
+
     let nextFrameTime = startTime;
     let isPausedForCapture = false;
-    
+
     return new Promise<void>((resolve, reject) => {
       let animationFrameId: number | null = null;
-      
+
+      const cleanup = () => {
+        if (animationFrameId !== null) {
+          cancelAnimationFrame(animationFrameId);
+          animationFrameId = null;
+        }
+        video.removeEventListener('error', onError);
+        video.pause();
+      };
+
+      const onError = () => {
+        cleanup();
+        reject(new Error('Video playback error'));
+      };
+
       const captureLoop = async () => {
         if (this.cancelled) {
           cleanup();
           resolve();
           return;
         }
-        
+
         const currentTime = video.currentTime;
-        
-        // 流控逻辑：如果视频播放太快（超过下一帧时间 0.1秒），暂停等待捕获
-        // 这样可以防止 2倍速播放导致跳帧或提前结束
         if (!video.paused && currentTime > nextFrameTime + 0.1) {
           video.pause();
           isPausedForCapture = true;
         }
-        
-        // 如果已经追上进度（小于 0.05秒差距），且是因为捕获暂停的，则恢复播放
         if (isPausedForCapture && currentTime <= nextFrameTime + 0.05 && !video.ended) {
-          await video.play().catch(() => {});
+          await video.play().catch(() => undefined);
           isPausedForCapture = false;
         }
-        
-        // 检查是否需要捕获当前帧
-        // 我们允许 currentTime 稍微超过 nextFrameTime，只要不超过太远
+
         if (currentTime >= nextFrameTime) {
-          // 等待编码队列有空间
           while (this.encodeQueue > this.MAX_ENCODE_QUEUE && !this.cancelled) {
-            await new Promise((r) => setTimeout(r, 5));
+            await new Promise((r) => setTimeout(r, 2));
           }
-          
           if (this.cancelled) {
             cleanup();
             resolve();
             return;
           }
-          
+
           try {
             const timestamp = this.chunkCount * frameDuration;
-            
-            // 调试日志（只打印前几帧）
-            if (this.chunkCount < 5) {
-               console.log(`[VideoExporter] Capture frame ${this.chunkCount}: time=${timestamp}μs, videoTime=${currentTime}s`);
-            }
-            
-            // 直接从播放中的视频创建 VideoFrame
             const videoFrame = new VideoFrame(video, { timestamp: 0 });
-            await this.renderer!.renderFrame(videoFrame, currentTime * 1000000);
+            await this.renderer!.renderFrame(videoFrame, currentTime * 1_000_000);
             videoFrame.close();
-            
+
             const canvas = this.renderer!.getCanvas();
-            
             const exportFrame = new VideoFrame(canvas, {
-              timestamp: timestamp,
+              timestamp,
               duration: frameDuration,
             });
-            
+
             this.encodeQueue++;
-            this.encoder!.encode(exportFrame, { keyFrame: this.chunkCount % 150 === 0 });
+            this.encoder!.encode(exportFrame, {
+              keyFrame: this.chunkCount % Math.max(30, this.config.frameRate * 2) === 0,
+            });
             exportFrame.close();
             this.chunkCount++;
-            
-            onFrameProcessed();
-            
-            // 交织写入音频
-            // 恢复为原始逻辑：直接写入音频块，不需要调整时间戳
-            // 因为我们现在保证了视频帧是完整的，音视频是对齐的
-            if (this.muxer && this.audioChunks.length > 0) {
-              const currentOutputTimestampUs = this.chunkCount * frameDuration;
-              const lookAheadUs = 500_000; // 0.5秒预读
-              
-              while (
-                this.audioChunks.length > 0 &&
-                this.audioChunks[0].chunk.timestamp <= currentOutputTimestampUs + lookAheadUs
-              ) {
-                const item = this.audioChunks.shift();
-                if (item) {
-                  const { chunk, meta } = item;
-                  await this.muxer.addAudioChunk(chunk, meta);
-                }
-              }
-            }
-            
-            // Progress
+
             if (this.config.onProgress && this.chunkCount % 5 === 0) {
-              const elapsed = (performance.now() - globalStartTime) / 1000;
-              const fps = this.chunkCount / (elapsed || 1);
-              const remaining = (totalFrames - this.chunkCount) / fps;
+              const elapsed = Math.max(0.001, (performance.now() - globalStartTime) / 1000);
+              const fps = this.chunkCount / elapsed;
+              const remaining = Math.max(0, (totalFrames - this.chunkCount) / Math.max(1, fps));
               this.config.onProgress({
                 currentFrame: this.chunkCount,
-                totalFrames: totalFrames,
-                percentage: Math.min(Math.round((this.chunkCount / totalFrames) * 100), 100),
+                totalFrames,
+                percentage: Math.min(99, Math.round((this.chunkCount / totalFrames) * 100)),
                 estimatedTimeRemaining: Math.ceil(remaining),
               });
             }
-            
-            // 推进到下一帧
+
             nextFrameTime += targetFrameInterval;
-            
-            // 如果连续捕获，确保稍微让出主线程
-            if (video.currentTime >= nextFrameTime) {
-                // 如果还落后很多，可能需要在同一帧循环里多捕获几次吗？
-                // 不，requestAnimationFrame 循环通常足够快。
-                // 如果我们在这里由循环捕获，画面会重复。
-                // 我们让循环继续。
-            }
-            
           } catch (e) {
-            console.error("Frame capture error:", e);
+            console.error('[VideoExporter] Playback frame capture error:', e);
           }
         }
-        
-        // 结束条件：必须在所有帧都处理完，或者视频真的结束了且我们也到了末尾
-        // 注意：endTime 是片段结束时间
+
         if ((video.ended || currentTime >= endTime) && currentTime < nextFrameTime) {
-             // 视频播完了，且我们没有下一帧要捕获了（nextFrameTime > currentTime 说明我们已经捕获到了尽头）
-             cleanup();
-             resolve();
-             return;
+          cleanup();
+          resolve();
+          return;
         }
-        
-        // 如果视频结束了，但 nextFrameTime 还没到？说明我们丢帧了。
-        // 但有了流控，这种情况应该很罕见。如果真的发生，强制退出避免死循环。
-        if (video.ended && this.chunkCount < totalFrames * 0.99) {
-             console.warn("Video ended early, some frames might be missing.");
-             cleanup();
-             resolve();
-             return;
+        if (video.ended) {
+          cleanup();
+          resolve();
+          return;
         }
-        
+
         animationFrameId = requestAnimationFrame(captureLoop);
       };
-      
-      const onError = (e: Event) => {
-        console.error("Video playback error", e);
-        cleanup();
-        reject(new Error("Video playback error"));
-      };
-      
-      const cleanup = () => {
-        if (animationFrameId !== null) {
-          cancelAnimationFrame(animationFrameId);
-          animationFrameId = null;
-        }
-        video.removeEventListener("error", onError);
-        video.pause();
-      };
-      
-      video.addEventListener("error", onError, { once: true });
-      
+
+      video.addEventListener('error', onError, { once: true });
       animationFrameId = requestAnimationFrame(captureLoop);
     });
   }
 
+  /**
+   * 优选高画质硬件编码器：
+   * - 4K@60fps 优先 H.264 High Profile Level 5.2 (avc1.640034)
+   * - 其他优先 H.264 High Profile Level 5.1 (avc1.640033)
+   * - 明确写入 BT.709 色彩元数据，消除画面发灰偏色
+   */
   private async initializeEncoder(): Promise<void> {
     this.encodeQueue = 0;
     this.muxingPromises = [];
     this.chunkCount = 0;
     let videoDescription: Uint8Array | undefined;
 
+    const is4K60 = this.config.width * this.config.height >= 3840 * 2160 && this.config.frameRate >= 50;
+    const candidateCodecs = is4K60
+      ? ['avc1.640034', 'avc1.640033', 'avc1.4d0034']
+      : [this.config.codec || 'avc1.640033', 'avc1.640032', 'avc1.4d0033'];
+
+    let chosenConfig: VideoEncoderConfig | null = null;
+    for (const codec of candidateCodecs) {
+      const hwConfig: VideoEncoderConfig = {
+        codec,
+        width: this.config.width,
+        height: this.config.height,
+        bitrate: this.config.bitrate,
+        framerate: this.config.frameRate,
+        latencyMode: 'quality',
+        bitrateMode: 'variable',
+        hardwareAcceleration: 'prefer-hardware',
+      };
+      const hwSupport = await VideoEncoder.isConfigSupported(hwConfig).catch(() => ({ supported: false }));
+      if (hwSupport.supported) {
+        chosenConfig = hwConfig;
+        this.activeCodec = codec;
+        break;
+      }
+    }
+
+    if (!chosenConfig) {
+      this.activeCodec = this.config.codec || 'avc1.640033';
+      chosenConfig = {
+        codec: this.activeCodec,
+        width: this.config.width,
+        height: this.config.height,
+        bitrate: this.config.bitrate,
+        framerate: this.config.frameRate,
+        latencyMode: 'quality',
+        bitrateMode: 'variable',
+        hardwareAcceleration: 'no-preference',
+      };
+    }
+
     this.encoder = new VideoEncoder({
       output: (chunk, meta) => {
         if (meta?.decoderConfig?.description && !videoDescription) {
           const desc = meta.decoderConfig.description;
-          videoDescription = new Uint8Array(
-            desc instanceof ArrayBuffer ? desc : (desc as any),
-          );
+          videoDescription =
+            desc instanceof ArrayBuffer
+              ? new Uint8Array(desc)
+              : new Uint8Array((desc as ArrayBufferView).buffer, (desc as ArrayBufferView).byteOffset, (desc as ArrayBufferView).byteLength);
           this.videoDescription = videoDescription;
         }
         if (meta?.decoderConfig?.colorSpace && !this.videoColorSpace) {
           this.videoColorSpace = meta.decoderConfig.colorSpace;
         }
 
-        const isFirstChunk = this.chunkCount === 0;
+        const isFirstChunk = this.muxingPromises.length === 0;
 
         const muxingPromise = (async () => {
           try {
             if (isFirstChunk && this.videoDescription) {
-              const colorSpace = this.videoColorSpace || {
-                primaries: "bt709",
-                transfer: "iec61966-2-1",
-                matrix: "rgb",
-                fullRange: true,
-              };
-
               const metadata: EncodedVideoChunkMetadata = {
                 decoderConfig: {
-                  codec: this.config.codec || "avc1.640033",
+                  codec: this.activeCodec,
                   codedWidth: this.config.width,
                   codedHeight: this.config.height,
                   description: this.videoDescription,
-                  colorSpace,
+                  colorSpace: this.videoColorSpace || BT709_COLOR_SPACE,
                 },
               };
-
               await this.muxer!.addVideoChunk(chunk, metadata);
             } else {
               await this.muxer!.addVideoChunk(chunk, meta);
             }
           } catch (error) {
-            console.error("Muxing error:", error);
+            console.error('[VideoExporter] Muxing error:', error);
           }
         })();
 
@@ -458,315 +691,21 @@ export class VideoExporter {
         this.encodeQueue--;
       },
       error: (error) => {
-        console.error("Encoder error:", error);
+        console.error('[VideoExporter] Encoder error:', error);
         this.cancelled = true;
       },
     });
 
-    const codec = this.config.codec || "avc1.640033";
-    const encoderConfig: VideoEncoderConfig = {
-      codec,
-      width: this.config.width,
-      height: this.config.height,
-      bitrate: this.config.bitrate,
-      framerate: this.config.frameRate,
-      latencyMode: "quality",
-      bitrateMode: "variable",
-      hardwareAcceleration: "prefer-hardware",
-    };
-
-    const support = await VideoEncoder.isConfigSupported(encoderConfig);
-    if (support.supported) {
-      this.encoder.configure(encoderConfig);
-    } else {
-      encoderConfig.hardwareAcceleration = "no-preference";
-      this.encoder.configure(encoderConfig);
-    }
+    this.encoder.configure(chosenConfig);
   }
 
   /**
-   * FFmpeg 高速导出逻辑
-   * 快速路径：无 Zoom/Annotation 时使用纯 FFmpeg 管线（10-20x）
-   * 慢速路径：有复杂特效时使用 PixiJS 渲染 + FFmpeg 编码（~1x）
-   */
-  private async exportWithFfmpeg(): Promise<ExportResult> {
-    const hasZoom = this.config.zoomRegions && this.config.zoomRegions.length > 0;
-    const hasAnnotations = this.config.annotationRegions && this.config.annotationRegions.length > 0;
-    const canUseFastPath = !hasZoom && !hasAnnotations;
-
-    if (canUseFastPath) {
-      return await this.exportFastPath();
-    }
-    try {
-      // 慢速路径：1. 初始化资源
-      this.decoder = new VideoFileDecoder();
-      const videoInfo = await this.decoder.loadVideo(this.config.videoUrl);
-      this.videoElement = this.decoder.getVideoElement();
-      if (!this.videoElement) throw new Error("Video element not available");
-
-      this.renderer = new FrameRenderer({
-        width: this.config.width,
-        height: this.config.height,
-        wallpaper: this.config.wallpaper,
-        zoomRegions: this.config.zoomRegions,
-        showShadow: this.config.showShadow,
-        shadowIntensity: this.config.shadowIntensity,
-        showBlur: this.config.showBlur,
-        motionBlurEnabled: this.config.motionBlurEnabled,
-        borderRadius: this.config.borderRadius,
-        padding: this.config.padding,
-        cropRegion: this.config.cropRegion,
-        videoWidth: videoInfo.width,
-        videoHeight: videoInfo.height,
-        annotationRegions: this.config.annotationRegions,
-        previewWidth: this.config.previewWidth,
-        previewHeight: this.config.previewHeight,
-      });
-      await this.renderer.initialize();
-
-      // 不需要 initializeEncoder，因为编码在主进程
-
-      // 2. 导出准备
-      const effectiveDuration = this.getEffectiveDuration(videoInfo.duration);
-      const totalFrames = Math.ceil(effectiveDuration * this.config.frameRate);
-
-      this.videoElement.muted = true;
-      this.videoElement.pause();
-
-      let processedFrames = 0;
-
-      // 提取计算片段的逻辑
-      const trimRegions = this.config.trimRegions || [];
-      const segments: { start: number; end: number }[] = [];
-      let currentPos = 0;
-      for (const trim of [...trimRegions].sort((a,b)=>a.startMs-b.startMs)) {
-        if (trim.startMs > currentPos) segments.push({ start: currentPos/1000, end: trim.startMs/1000 });
-        currentPos = trim.endMs;
-      }
-      if (currentPos < videoInfo.duration * 1000) segments.push({ start: currentPos/1000, end: videoInfo.duration });
-      if (segments.length === 0) segments.push({ start: 0, end: videoInfo.duration });
-
-      // 检查是否支持纯全链路前端极速硬解管线 (Option C: 无 IPC 瓶颈)
-      // 如果支持，我们直接启动本地方案，根本不调用 ffmpegExport.start，从而修复后端锁死问题！
-      if ('VideoDecoder' in window && 'VideoEncoder' in window && this.config.videoUrl.endsWith('.mp4')) {
-        console.log('[VideoExporter] WebCodecs Encoder/Decoder is available. Using High-Speed Pure Frontend Pipeline (Option C).');
-        return await this.exportWithPureWebCodecsLocal(segments);
-      }
-
-      // 让主窗口通过 IPC 通知系统获取导出路径
-      // 在这里我们需要一个输出路径。为了方便，我们让主进程在 temp 目录生成，
-      // 导出完成后再由 saveExportedVideo 移动。
-      const tempPath = `export_${Date.now()}.mp4`;
-
-      // 启动启动 FFmpeg 会话
-      const startResult = await window.electronAPI.ffmpegExport.start({
-        outputPath: tempPath,
-        width: this.config.width,
-        height: this.config.height,
-        fps: this.config.frameRate,
-        audioPath: this.config.videoUrl, // 传入原始视频路径以提取音轨同步封装
-        crf: 18,
-        useHwAccel: true, // 默认开启硬件加速优化速度
-      });
-
-      if (!startResult.ok) {
-        throw new Error(`FFmpeg start failed: ${startResult.error}`);
-      }
-
-      // 监听完成
-      const exportDonePromise = new Promise<{ success: boolean; outputPath?: string; error?: string }>(
-        (resolve) => {
-          const unsubscribe = window.electronAPI.ffmpegExport.onDone((result) => {
-            unsubscribe();
-            resolve(result);
-          });
-        }
-      );
-
-      let cumulativeTime = 0;
-      const configFrameRate = this.config.frameRate;
-
-      for (const segment of segments) {
-        if (this.cancelled) break;
-
-        // 每段只在开头做一次 seek（段间跳转）
-        this.videoElement.currentTime = segment.start;
-        await new Promise<void>((r) => {
-          const onSeeked = () => { this.videoElement?.removeEventListener('seeked', onSeeked); r(); };
-          this.videoElement?.addEventListener('seeked', onSeeked, { once: true });
-          setTimeout(() => { this.videoElement?.removeEventListener('seeked', onSeeked); r(); }, 2000);
-        });
-
-        // 使用顺序播放捕获帧：比逐帧 Seek 快 3-5 倍
-        const segEnd = segment.end;
-        const video = this.videoElement;
-        const renderer = this.renderer;
-        const cancelled = () => this.cancelled;
-        const onProgress = this.config.onProgress;
-        const ffmpegExport = window.electronAPI.ffmpegExport;
-
-        await new Promise<void>((resolveSegment) => {
-          let pending = false; // 防止帧处理重入
-
-          const processNextFrame = async () => {
-            if (pending) return;
-            pending = true;
-
-            try {
-              if (cancelled() || !video) {
-                video?.pause();
-                resolveSegment();
-                return;
-              }
-
-              const currentTime = video.currentTime;
-              if (currentTime >= segEnd - 0.01) {
-                video.pause();
-                resolveSegment();
-                return;
-              }
-
-              // 暂停视频以稳定当前帧
-              video.pause();
-
-              // 捕获 + 渲染
-              let videoFrame: VideoFrame | null = null;
-              try {
-                videoFrame = new VideoFrame(video, { timestamp: 0 });
-                await renderer.renderFrame(videoFrame, currentTime * 1000000);
-              } catch (e) {
-                console.error("[FFmpegExporter] Frame capture failed:", e);
-              } finally {
-                videoFrame?.close();
-              }
-
-              //读取像素（compositeCanvas 是 2D canvas）
-              const canvas = renderer.getCanvas();
-              const ctx = canvas.getContext('2d')!;
-              const frameBuffer = ctx.getImageData(0, 0, canvas.width, canvas.height).data.buffer as ArrayBuffer;
-
-              // 严格音画同步 (Strict CFR sync):
-              // 根据目前累积的时间，计算应该发送多少帧到 FFmpeg
-              const globalVideoTime = cumulativeTime + (currentTime - segment.start);
-              const targetFrames = Math.floor(globalVideoTime * configFrameRate) + 1;
-              const framesToPush = targetFrames - processedFrames;
-
-              if (framesToPush > 0) {
-                // 如果落后目标帧数，补帧（通常是1帧，如果是跳帧或低帧率可能会补偿多帧）
-                for (let i = 0; i < framesToPush; i++) {
-                  let bufferToSend: ArrayBuffer;
-                  if (i === framesToPush - 1) {
-                    bufferToSend = frameBuffer; // 最后一帧直接使用
-                  } else {
-                    bufferToSend = frameBuffer.slice(0); // 复制 buffer 防止被移交所有权
-                  }
-                  
-                  const pushPromise = ffmpegExport.pushFrame(bufferToSend);
-                  processedFrames++;
-
-                  if (onProgress && processedFrames % 5 === 0) {
-                    onProgress({
-                      currentFrame: processedFrames,
-                      totalFrames,
-                      percentage: Math.min(Math.round((processedFrames / totalFrames) * 100), 100),
-                      estimatedTimeRemaining: 0,
-                    });
-                  }
-
-                  // 背压控制：每 10 帧等一次
-                  if (processedFrames % 10 === 0) {
-                    await pushPromise;
-                  }
-                } // 结束 for
-              } // 结束 if
-
-              // 恢复播放，等待下一帧
-              pending = false;
-              video.play();
-
-              if ('requestVideoFrameCallback' in video) {
-                (video as HTMLVideoElement).requestVideoFrameCallback(() => processNextFrame());
-              } else {
-                requestAnimationFrame(() => processNextFrame());
-              }
-
-            } catch (err) {
-              console.error("[FFmpegExporter] Loop error:", err);
-              pending = false;
-              video?.pause();
-              resolveSegment();
-            }
-          };
-
-          // 启动帧回调循环
-          video.playbackRate = 1.0;
-          
-          // 监听视频播放到末尾，防止 requestVideoFrameCallback 不再回调导致卡死
-          video.addEventListener('ended', () => {
-            video.pause();
-            resolveSegment();
-          }, { once: true });
-
-          if ('requestVideoFrameCallback' in video) {
-            (video as HTMLVideoElement).requestVideoFrameCallback(() => processNextFrame());
-          } else {
-            requestAnimationFrame(() => processNextFrame());
-          }
-          video.play();
-        });
-
-        cumulativeTime += (segment.end - segment.start);
-      }
-
-      if (this.cancelled) {
-        await window.electronAPI.ffmpegExport.cancel();
-        return { success: false, error: "Export cancelled" };
-      }
-
-      // 4. 完成
-      await window.electronAPI.ffmpegExport.finish();
-      const doneResult = await exportDonePromise;
-
-      if (!doneResult.success) {
-        throw new Error(doneResult.error || "FFmpeg export failed");
-      }
-      
-      // 返回路径。虽然 ExportResult 类型可能需要更新，
-      // 但我先把它放在 blob 位置或者直接返回。
-      // 注意：这里需要确保 UI 层能处理 blob 为空的情况。
-      return { 
-        success: true, 
-        blob: new Blob([]),
-        filePath: doneResult.outputPath
-      } as ExportResult;
-
-    } catch (error) {
-      console.error("FFmpeg export error:", error);
-      return { success: false, error: String(error) };
-    } finally {
-      this.cleanup();
-    }
-  }
-
-  /**
-   * 快速路径：纯 FFmpeg 管线，10-20x 速度
+   * 纯 FFmpeg 极速直通路径（仅纯色背景、无任何特效时触发）
    */
   private async exportFastPath(): Promise<ExportResult> {
-    console.log('[VideoExporter] 使用纯 FFmpeg 快速导出路径');
-
     const tempPath = `export_${Date.now()}.mp4`;
+    const bgColor = this.config.wallpaper.startsWith('#') ? this.config.wallpaper : '#1a1a2e';
 
-    // 解析背景色
-    let bgColor = '#1a1a2e';
-    const wallpaper = this.config.wallpaper || '';
-    if (wallpaper.startsWith('#')) {
-      bgColor = wallpaper;
-    } else if (wallpaper.includes('#')) {
-      const match = wallpaper.match(/#[0-9a-fA-F]{3,8}/);
-      if (match) bgColor = match[0];
-    }
-
-    // 监听进度
     let unsubProgress: (() => void) | null = null;
     if (this.config.onProgress) {
       unsubProgress = window.electronAPI.ffmpegExport.onProgress((progress: { percentage: number }) => {
@@ -780,15 +719,19 @@ export class VideoExporter {
     }
 
     try {
+      // 将百分比 padding (0-100) 转换为与 FrameRenderer 一致的像素边距
+      const paddingScale = 1.0 - ((this.config.padding ?? 0) / 100) * 0.4;
+      const paddingPx = Math.round(((1.0 - paddingScale) * Math.min(this.config.width, this.config.height)) / 2);
+
       const result = await window.electronAPI.ffmpegExport.fastExport({
         inputPath: this.config.videoUrl,
         outputPath: tempPath,
         width: this.config.width,
         height: this.config.height,
         fps: this.config.frameRate,
-        padding: this.config.padding ?? 32,
+        padding: paddingPx,
         background: bgColor,
-        crf: 18,
+        crf: 16,
       });
 
       unsubProgress?.();
@@ -799,11 +742,10 @@ export class VideoExporter {
 
       return {
         success: true,
-        blob: new Blob([]),
         filePath: result.outputPath,
-      } as ExportResult;
+      };
     } catch (error) {
-      console.error('FFmpeg fast export error:', error);
+      console.error('[VideoExporter] FFmpeg fast export error:', error);
       return { success: false, error: String(error) };
     } finally {
       unsubProgress?.();
@@ -813,32 +755,41 @@ export class VideoExporter {
 
   cancel(): void {
     this.cancelled = true;
+    void this.muxer?.abort();
     this.cleanup();
   }
 
   private cleanup(): void {
     if (this.encoder) {
       try {
-        if (this.encoder.state === "configured") this.encoder.close();
-      } catch (e) {}
+        if (this.encoder.state === 'configured') this.encoder.close();
+      } catch {
+        // ignore close error
+      }
       this.encoder = null;
     }
     if (this.decoder) {
       try {
         this.decoder.destroy();
-      } catch (e) {}
+      } catch {
+        // ignore destroy error
+      }
       this.decoder = null;
     }
     if (this.renderer) {
       try {
         this.renderer.destroy();
-      } catch (e) {}
+      } catch {
+        // ignore destroy error
+      }
       this.renderer = null;
     }
     if (this.audioExtractor) {
       try {
         this.audioExtractor.destroy();
-      } catch (e) {}
+      } catch {
+        // ignore destroy error
+      }
       this.audioExtractor = null;
     }
 
@@ -851,194 +802,5 @@ export class VideoExporter {
     this.hasAudio = false;
     this.audioChunks = [];
     this.videoElement = null;
-  }
-
-  /**
-   * 纯前端极速架构：彻底解决 getImageData 阻断与 IPC 传输瓶颈，全面接管 解码->渲染->编码->混流
-   */
-  private async exportWithPureWebCodecsLocal(segments: {start: number, end: number}[]): Promise<ExportResult> {
-    const configFrameRate = this.config.frameRate;
-    const totalDuration = segments.reduce((acc, seg) => acc + (seg.end - seg.start), 0);
-    const totalFrames = Math.ceil(totalDuration * configFrameRate);
-    let processedFrames = 0;
-
-    try {
-      this.cancelled = false;
-      this.encodeQueue = 0;
-      this.chunkCount = 0;
-      
-      // 1. 之前慢速路径已初始化了 this.renderer，但安全起见确保可用（如果未初始化则重写一遍也可以不写，因为外面已经调用了）
-      // 外面调用 exportWithPureWebCodecsLocal 时，其实 this.renderer 已经 new 好并初始化了。
-      // 我们必须初始化 Encoder 和 Muxer 和 Audio！
-      
-      await this.initializeEncoder();
-      
-      this.audioExtractor = new AudioExtractor({
-        videoUrl: this.config.videoUrl, // mp4 url
-        trimRegions: this.config.trimRegions?.map((t) => ({ startMs: t.startMs, endMs: t.endMs })),
-      });
-      
-      this.hasAudio = await this.audioExtractor.decode();
-      this.muxer = new VideoMuxer(this.config, this.hasAudio);
-      await this.muxer.initialize();
-
-      if (this.hasAudio) {
-        this.audioChunks = await this.audioExtractor.getAllEncodedChunks();
-      }
-
-      // 3. 执行纯硬件极速流通道
-      // 3. 执行纯硬件极速流通道
-      return await new Promise<ExportResult>((resolve, reject) => {
-        let decoder: VideoDecoder | null = null;
-        let isDecoderFlushed = false;
-        
-        const pendingFrames: VideoFrame[] = [];
-
-        const finishExport = async () => {
-           try {
-             if (this.encoder && this.encoder.state === "configured") {
-               await this.encoder.flush();
-               this.encoder.close();
-             }
-             
-             if (this.audioChunks.length > 0 && this.muxer) {
-               for (const { chunk, meta } of this.audioChunks) {
-                 await this.muxer.addAudioChunkWithAdjustedTimestamp(chunk, meta, 1.0);
-               }
-               this.audioChunks = [];
-             }
-             
-             await Promise.all(this.muxingPromises);
-             const blob = await this.muxer!.finalize();
-             
-             resolve({ success: true, blob } as ExportResult);
-           } catch (e) {
-             reject(e);
-           }
-           this.cleanup();
-        };
-
-        const framePump = async () => {
-           while (!this.cancelled) {
-              if (pendingFrames.length === 0) {
-                 if (isDecoderFlushed) {
-                    break;
-                 }
-                 await new Promise(r => setTimeout(r, 2));
-                 continue;
-              }
-
-              const frame = pendingFrames.shift()!;
-              const frameTime = frame.timestamp / 1e6; // 秒
-
-              // 裁剪逻辑匹配
-              let inSegment = false;
-              let mappedTime = 0;
-              let cumTime = 0;
-              for (const seg of segments) {
-                if (frameTime >= seg.start - 0.05 && frameTime <= seg.end + 0.05) {
-                   inSegment = true;
-                   mappedTime = cumTime + Math.max(0, frameTime - seg.start);
-                   break;
-                }
-                cumTime += (seg.end - seg.start);
-              }
-
-              if (inSegment) {
-                 try {
-                    // 渲染并零拷贝投递给 Encoder (GPU -> GPU)
-                    await this.renderer!.renderFrame(frame, mappedTime * 1e6);
-                    const expectedFrames = Math.floor(mappedTime * configFrameRate) + 1;
-                    const framesToPush = expectedFrames - processedFrames;
-                    
-                    if (framesToPush > 0) {
-                       const canvas = this.renderer!.getCanvas();
-                       for (let i = 0; i < framesToPush; i++) {
-                          const targetTs = Math.round((processedFrames * 1000 * 1000) / configFrameRate); 
-                          
-                          // 等待队列减轻压力
-                          while (this.encodeQueue > this.MAX_ENCODE_QUEUE && !this.cancelled) {
-                             await new Promise(r => setTimeout(r, 2));
-                          }
-                          if (this.cancelled) break;
-                          
-                          // 零拷贝提取。这不涉及主内存！
-                          const newFrame = new VideoFrame(canvas, { timestamp: targetTs });
-                          
-                          this.encodeQueue++;
-                          const isKey = (processedFrames % 30) === 0;
-                          this.encoder!.encode(newFrame, { keyFrame: isKey });
-                          newFrame.close();
-                          
-                          processedFrames++;
-                          this.chunkCount++;
-                          
-                          if (this.config.onProgress && processedFrames % 10 === 0) {
-                            this.config.onProgress({ 
-                              currentFrame: processedFrames, 
-                              totalFrames, 
-                              percentage: Math.min(100, Math.round(processedFrames/totalFrames * 100)), 
-                              estimatedTimeRemaining: 0 
-                            });
-                          }
-                       }
-                    }
-                 } catch (e) {
-                    console.error('[WebCodecs Local] 渲染出错', e);
-                 }
-              }
-              frame.close();
-           }
-           if (!this.cancelled) {
-              finishExport();
-           }
-        };
-
-        // 启动抽水泵
-        framePump();
-
-        decoder = new VideoDecoder({
-          output: (frame) => {
-            if (this.cancelled) {
-               frame.close();
-               return;
-            }
-            pendingFrames.push(frame);
-          },
-          error: (e) => {
-            console.error('[WebCodecs Local] Decoder failed:', e);
-            reject(e);
-          }
-        });
-
-        console.log('[VideoExporter] Start Demuxer inside local WebCodecs run...');
-        const mp4Demux = new MP4Demuxer(this.config.videoUrl, {
-          onConfig: (config) => {
-            if (decoder && decoder.state === 'unconfigured') {
-               decoder.configure({ ...config, hardwareAcceleration: 'prefer-hardware' });
-            }
-          },
-          onChunk: (chunk) => {
-            if (decoder && decoder.state === 'configured') decoder.decode(chunk);
-          },
-          onDone: () => {
-            if (decoder?.state === 'configured') {
-              decoder.flush()
-                .then(() => { isDecoderFlushed = true; })
-                .catch((e) => reject(e));
-            } else {
-               isDecoderFlushed = true;
-            }
-          },
-          getDecodeQueueSize: () => (decoder ? decoder.decodeQueueSize : 0) + pendingFrames.length
-        });
-        
-        if (!mp4Demux) reject(new Error("MP4Demuxer init failed"));
-      });
-      
-    } catch (e) {
-      this.cleanup();
-      throw e;
-    }
   }
 }

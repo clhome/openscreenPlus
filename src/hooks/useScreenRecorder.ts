@@ -10,12 +10,18 @@ type UseScreenRecorderReturn = {
   togglePause: () => void;
 };
 
+type LegacyDesktopMediaDevices = MediaDevices & {
+  getUserMedia: (constraints: Record<string, unknown>) => Promise<MediaStream>;
+};
+
 export function useScreenRecorder(
   audioMode: AudioMode,
   selectedMicDeviceId: string | null
 ): UseScreenRecorderReturn {
   const [recording, setRecording] = useState(false);
   const [paused, setPaused] = useState(false);
+  const usingNativeRecorder = useRef(false);
+  const nativePausedRef = useRef(false);
   const mediaRecorder = useRef<MediaRecorder | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const stream = useRef<MediaStream | null>(null);
@@ -73,7 +79,33 @@ export function useScreenRecorder(
     return Math.round(18_000_000 * highFrameRateBoost);
   };
 
-  const stopRecording = useRef(() => {
+  const stopRecording = useRef(async () => {
+    // 1. 原生 Rust 硬件录屏停止路径（0 秒秒进编辑器，零内存拷贝）
+    if (usingNativeRecorder.current) {
+      usingNativeRecorder.current = false;
+      nativePausedRef.current = false;
+      setRecording(false);
+      setPaused(false);
+      pausedTime.current = 0;
+
+      // 先通知主进程停止鼠标录制
+      await window.electronAPI?.setRecordingState(false);
+
+      try {
+        const stopRes = await window.electronAPI?.nativeRecorder?.stop();
+        if (stopRes?.success && stopRes.outputPath) {
+          await window.electronAPI.setCurrentVideoPath(stopRes.outputPath);
+          await window.electronAPI.switchToEditor();
+        } else if (stopRes?.error) {
+          showError(new Error(stopRes.error), 'recording');
+        }
+      } catch (err) {
+        showError(err, 'recording');
+      }
+      return;
+    }
+
+    // 2. 浏览器 MediaRecorder 回退停止路径
     if (mediaRecorder.current?.state === "recording" || mediaRecorder.current?.state === "paused") {
       if (stream.current) {
         stream.current.getTracks().forEach(track => track.stop());
@@ -97,7 +129,26 @@ export function useScreenRecorder(
   });
 
   // 暂停/继续录制
-  const togglePause = useRef(() => {
+  const togglePause = useRef(async () => {
+    if (usingNativeRecorder.current) {
+      if (!nativePausedRef.current) {
+        const res = await window.electronAPI?.nativeRecorder?.pause();
+        if (res?.success) {
+          nativePausedRef.current = true;
+          pauseStartTime.current = Date.now();
+          setPaused(true);
+        }
+      } else {
+        const res = await window.electronAPI?.nativeRecorder?.resume();
+        if (res?.success) {
+          nativePausedRef.current = false;
+          pausedTime.current += Date.now() - pauseStartTime.current;
+          setPaused(false);
+        }
+      }
+      return;
+    }
+
     if (!mediaRecorder.current) return;
 
     if (mediaRecorder.current.state === "recording") {
@@ -163,6 +214,37 @@ export function useScreenRecorder(
       const currentAudioMode = audioModeRef.current;
       const currentMicDeviceId = selectedMicDeviceIdRef.current;
 
+      // 优先尝试原生 Rust 硬件录屏引擎（WGC/ScreenCaptureKit + 硬件编码直写 MP4，4K60 低占用）
+      if (window.electronAPI?.nativeRecorder) {
+        try {
+          const check = await window.electronAPI.nativeRecorder.check();
+          if (check.available) {
+            const nativeRes = await window.electronAPI.nativeRecorder.start({
+              audioMode: currentAudioMode,
+              fps: TARGET_FRAME_RATE,
+              codec: 'h264',
+              captureCursor: true,
+            });
+            if (nativeRes.success) {
+              usingNativeRecorder.current = true;
+              nativePausedRef.current = false;
+              startTime.current = Date.now();
+              pausedTime.current = 0;
+              setRecording(true);
+              setPaused(false);
+              window.electronAPI?.setRecordingState(true);
+              console.log(
+                `[NativeRecorder] 已启动原生硬件录屏: ${nativeRes.width}x${nativeRes.height} @ ${nativeRes.fps}fps (${Math.round((nativeRes.bitrate || 0) / 1_000_000)}Mbps)`
+              );
+              return;
+            }
+            console.warn('[NativeRecorder] 启动失败，回退至浏览器录屏:', nativeRes.error);
+          }
+        } catch (nativeErr) {
+          console.warn('[NativeRecorder] 不可用，回退至浏览器录屏:', nativeErr);
+        }
+      }
+
 
       // 获取屏幕视频流（包含系统音频）
       const needsSystemAudio = currentAudioMode === 'system' || currentAudioMode === 'both';
@@ -173,7 +255,7 @@ export function useScreenRecorder(
       // 尝试同时获取视频和系统音频（这在某些系统上更可靠）
       if (needsSystemAudio) {
         try {
-          const combinedStream = await (navigator.mediaDevices as any).getUserMedia({
+          const combinedStream = await (navigator.mediaDevices as LegacyDesktopMediaDevices).getUserMedia({
             audio: {
               mandatory: {
                 chromeMediaSource: "desktop",
@@ -198,7 +280,7 @@ export function useScreenRecorder(
           // 无法同时获取视频和系统音频，尝试分开获取
 
           // 分开获取视频
-          const videoStream = await (navigator.mediaDevices as any).getUserMedia({
+          const videoStream = await (navigator.mediaDevices as LegacyDesktopMediaDevices).getUserMedia({
             audio: false,
             video: {
               mandatory: {
@@ -215,7 +297,7 @@ export function useScreenRecorder(
 
           // 尝试单独获取系统音频
           try {
-            const systemAudioStream = await (navigator.mediaDevices as any).getUserMedia({
+            const systemAudioStream = await (navigator.mediaDevices as LegacyDesktopMediaDevices).getUserMedia({
               audio: {
                 mandatory: {
                   chromeMediaSource: "desktop",
@@ -239,7 +321,7 @@ export function useScreenRecorder(
         // WGC 在 audio:false 时可能会失败（错误代码 -2147024809）
         // 请求带音频的流后，我们会丢弃音频轨道
         try {
-          const combinedStream = await (navigator.mediaDevices as any).getUserMedia({
+          const combinedStream = await (navigator.mediaDevices as LegacyDesktopMediaDevices).getUserMedia({
             audio: {
               mandatory: {
                 chromeMediaSource: "desktop",
@@ -273,7 +355,7 @@ export function useScreenRecorder(
           // 如果带系统音频的请求失败，尝试使用麦克风作为“虚拟”音频源
           // 这样可以满足 WGC 对音频轨道的需求，避免 -2147024809 错误
           try {
-            const dummyMicStream = await (navigator.mediaDevices as any).getUserMedia({
+            const dummyMicStream = await (navigator.mediaDevices as LegacyDesktopMediaDevices).getUserMedia({
               audio: true, // 请求默认麦克风
               video: {
                 mandatory: {
@@ -298,7 +380,7 @@ export function useScreenRecorder(
             console.warn('Dummy mic workaround failed, falling back to video only...', dummyMicError);
             // 如果连麦克风请求也失败（例如无麦克风权限），只能使用无音频的请求作为最后后备
             // 这可能会在控制台产生 WGC 错误日志，但通常能成功开始视频录制
-            const videoStream = await (navigator.mediaDevices as any).getUserMedia({
+            const videoStream = await (navigator.mediaDevices as LegacyDesktopMediaDevices).getUserMedia({
               audio: false,
               video: {
                 mandatory: {
@@ -331,7 +413,6 @@ export function useScreenRecorder(
           // 如果指定了设备 ID，则使用该设备
           if (currentMicDeviceId) {
             micConstraints.deviceId = { exact: currentMicDeviceId };
-          } else {
           }
 
           const micStream = await navigator.mediaDevices.getUserMedia({
@@ -339,8 +420,6 @@ export function useScreenRecorder(
             video: false,
           });
           const micTracks = micStream.getAudioTracks();
-          if (micTracks.length > 0) {
-          }
           tracks.push(...micTracks);
         } catch (micError) {
           // 如果指定的设备失败，尝试使用默认设备
@@ -366,8 +445,6 @@ export function useScreenRecorder(
       // 分离视频和音频轨道
       const audioTracks = tracks.filter(t => t.kind === 'audio');
       const videoTracks = tracks.filter(t => t.kind === 'video');
-
-      let finalStream: MediaStream;
 
       // 无论是否有音频轨道，都通过 AudioContext 处理
       // 这确保音频被正确缓冲和同步，避免与视频帧率不匹配导致画面闪烁
@@ -417,7 +494,7 @@ export function useScreenRecorder(
       }
 
       // 创建最终的流：视频轨道 + 处理后的音频轨道
-      finalStream = new MediaStream([
+      const finalStream = new MediaStream([
         ...videoTracks,
         ...destination.stream.getAudioTracks()
       ]);
@@ -433,7 +510,8 @@ export function useScreenRecorder(
           width: { ideal: TARGET_WIDTH, max: TARGET_WIDTH },
           height: { ideal: TARGET_HEIGHT, max: TARGET_HEIGHT },
         });
-      } catch (error) {
+      } catch {
+        // ignore unsupported constraints
       }
 
       let { width = 1920, height = 1080 } = videoTrack.getSettings();

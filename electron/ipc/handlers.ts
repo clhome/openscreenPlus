@@ -7,6 +7,7 @@ import path from 'node:path'
 import { RECORDINGS_DIR } from '../main'
 import { uIOhook, UiohookMouseEvent } from 'uiohook-napi'
 import { remuxToMp4 } from '../ffmpegExport'
+import { nativeRecorder } from '../nativeRecorder'
 
 let selectedSource: any = null
 let mouseTrackingInterval: NodeJS.Timeout | null = null
@@ -132,7 +133,7 @@ export function registerIpcHandlers(
   ipcMain.handle('get-recorded-video-path', async () => {
     try {
       const files = await fs.readdir(RECORDINGS_DIR)
-      const videoFiles = files.filter(file => file.endsWith('.webm'))
+      const videoFiles = files.filter(file => file.endsWith('.mp4') || file.endsWith('.webm'))
 
       if (videoFiles.length === 0) {
         return { success: false, message: 'No recorded video found' }
@@ -146,6 +147,68 @@ export function registerIpcHandlers(
       console.error('Failed to get video path:', error)
       return { success: false, message: 'Failed to get video path', error: String(error) }
     }
+  })
+
+  // ── 原生 Rust 硬件录屏引擎 IPC ────────────────────────────────────
+  ipcMain.handle('native-recorder:check', async () => {
+    return await nativeRecorder.checkAvailability()
+  })
+
+  ipcMain.handle('native-recorder:start', async (_: unknown, opts: {
+    audioMode?: 'none' | 'system' | 'mic' | 'both'
+    fps?: number
+    codec?: 'h264' | 'hevc'
+    captureCursor?: boolean
+  }) => {
+    if (!selectedSource) {
+      return { success: false, error: '请先选择录制源' }
+    }
+    const fileName = `recording-${Date.now()}.mp4`
+    const outputPath = path.join(RECORDINGS_DIR, fileName)
+    return await nativeRecorder.start({
+      outputPath,
+      sourceId: selectedSource.id,
+      sourceName: selectedSource.name,
+      displayId: selectedSource.display_id,
+      audioMode: opts?.audioMode ?? 'none',
+      fps: opts?.fps ?? 60,
+      codec: opts?.codec ?? 'h264',
+      captureCursor: opts?.captureCursor ?? true,
+    })
+  })
+
+  ipcMain.handle('native-recorder:pause', async () => {
+    return await nativeRecorder.pause()
+  })
+
+  ipcMain.handle('native-recorder:resume', async () => {
+    return await nativeRecorder.resume()
+  })
+
+  ipcMain.handle('native-recorder:stop', async () => {
+    const result = await nativeRecorder.stop()
+    if (result.success && result.outputPath) {
+      currentVideoPath = result.outputPath
+      // 将采集到的鼠标轨迹和点击数据写入对应的 .mouse.json（供编辑器自动缩放使用）
+      if (mousePositions.length > 0 || mouseClicks.length > 0) {
+        try {
+          const mouseDataPath = result.outputPath.replace(/\.[^.]+$/, '.mouse.json')
+          await fs.writeFile(mouseDataPath, JSON.stringify({
+            version: 2,
+            frameRate: 30,
+            sourceWidth: recordingSourceBounds?.width || 0,
+            sourceHeight: recordingSourceBounds?.height || 0,
+            positions: mousePositions,
+            clicks: mouseClicks
+          }))
+          mousePositions = []
+          mouseClicks = []
+        } catch (err) {
+          console.error('[NativeRecorder] 保存鼠标轨迹数据失败:', err)
+        }
+      }
+    }
+    return result
   })
 
   ipcMain.handle('set-recording-state', (_: unknown, recording: boolean) => {

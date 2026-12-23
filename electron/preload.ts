@@ -191,9 +191,32 @@ contextBridge.exposeInMainWorld('electronAPI', {
      * 监听导出进度事件（快速导出使用）
      */
     onProgress: (callback: (progress: { percentage: number; speed: string }) => void) => {
-      const listener = (_event: any, progress: any) => callback(progress);
+      const listener = (_event: unknown, progress: { percentage: number; speed: string }) => callback(progress);
       ipcRenderer.on('ffmpeg:export-progress', listener);
       return () => ipcRenderer.removeListener('ffmpeg:export-progress', listener);
     },
+  },
+
+  // ── 流式分块写盘 API（低内存 4K 导出） ─────────────────────────
+  exportStream: {
+    open: (fileName: string) => ipcRenderer.invoke('export-stream:open', fileName),
+    write: (streamId: string, position: number, data: Uint8Array | ArrayBuffer) =>
+      ipcRenderer.invoke('export-stream:write', streamId, position, data),
+    close: (streamId: string) => ipcRenderer.invoke('export-stream:close', streamId),
+    abort: (streamId: string) => ipcRenderer.invoke('export-stream:abort', streamId),
+  },
+
+  // ── 原生 Rust 硬件录屏引擎 API ─────────────────────────────────
+  nativeRecorder: {
+    check: () => ipcRenderer.invoke('native-recorder:check'),
+    start: (options: {
+      audioMode?: 'none' | 'system' | 'mic' | 'both';
+      fps?: number;
+      codec?: 'h264' | 'hevc';
+      captureCursor?: boolean;
+    }) => ipcRenderer.invoke('native-recorder:start', options),
+    pause: () => ipcRenderer.invoke('native-recorder:pause'),
+    resume: () => ipcRenderer.invoke('native-recorder:resume'),
+    stop: () => ipcRenderer.invoke('native-recorder:stop'),
   },
 })

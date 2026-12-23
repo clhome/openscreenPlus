@@ -1,277 +1,201 @@
 /**
- * 专业级离线音频提取器
- * 1. 使用 OfflineAudioContext 进行精确解码和剪辑拼接
- * 2. 严格控制 PCM 格式 (Float32 Planar) 以匹配 AudioEncoder
- * 3. 避免任何实时流依赖，确保导出稳定性
+ * 离线音频提取与剪辑拼接器
+ * - 修复了 trimRegions（被删除区间）与保留区间的逻辑反转问题
+ * - 升级 AAC 编码码率至 192kbps，保障清晰音质
  */
 
 export interface AudioSegment {
-    startMs: number;
-    endMs: number;
+  startMs: number;
+  endMs: number;
 }
 
 export interface AudioExtractorConfig {
-    videoUrl: string;
-    trimRegions?: AudioSegment[];
+  videoUrl: string;
+  /** 要剪掉（删除）的时间区间列表，单位毫秒 */
+  trimRegions?: AudioSegment[];
 }
 
 export class AudioExtractor {
-    private config: AudioExtractorConfig;
-    private audioContext: AudioContext | null = null;
-    private rawAudioBuffer: AudioBuffer | null = null;
-    private processedBuffer: AudioBuffer | null = null;
+  private config: AudioExtractorConfig;
+  private audioContext: AudioContext | null = null;
+  private rawAudioBuffer: AudioBuffer | null = null;
+  private processedBuffer: AudioBuffer | null = null;
 
-    constructor(config: AudioExtractorConfig) {
-        this.config = config;
+  constructor(config: AudioExtractorConfig) {
+    this.config = config;
+  }
+
+  async decode(): Promise<boolean> {
+    try {
+      const response = await fetch(this.config.videoUrl);
+      const arrayBuffer = await response.arrayBuffer();
+
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      this.audioContext = new AudioCtx();
+      if (!this.audioContext) {
+        throw new Error('AudioContext not supported');
+      }
+
+      this.rawAudioBuffer = await this.audioContext.decodeAudioData(arrayBuffer);
+      this.processedBuffer = this.processTrimRegions(this.rawAudioBuffer);
+
+      return true;
+    } catch (error) {
+      console.warn('[AudioExtractor] Failed to decode audio:', error);
+      return false;
+    }
+  }
+
+  /**
+   * 计算排除 trimRegions 后的保留区间，并拼接为连续 AudioBuffer
+   */
+  private processTrimRegions(source: AudioBuffer): AudioBuffer {
+    const trimRegions = this.config.trimRegions;
+    if (!trimRegions || trimRegions.length === 0) {
+      return source;
     }
 
-    /**
-     * 解码并处理音频
-     */
-    async decode(): Promise<boolean> {
+    const totalDurationMs = source.duration * 1000;
+    const sortedTrims = [...trimRegions]
+      .map((r) => ({
+        startMs: Math.max(0, Math.min(totalDurationMs, r.startMs)),
+        endMs: Math.max(0, Math.min(totalDurationMs, r.endMs)),
+      }))
+      .filter((r) => r.endMs > r.startMs)
+      .sort((a, b) => a.startMs - b.startMs);
+
+    if (sortedTrims.length === 0) {
+      return source;
+    }
+
+    // 计算保留区间（与 VideoExporter 逻辑严格对齐）
+    const keptSegments: AudioSegment[] = [];
+    let cursorMs = 0;
+    for (const trim of sortedTrims) {
+      if (trim.startMs > cursorMs) {
+        keptSegments.push({ startMs: cursorMs, endMs: trim.startMs });
+      }
+      cursorMs = Math.max(cursorMs, trim.endMs);
+    }
+    if (cursorMs < totalDurationMs) {
+      keptSegments.push({ startMs: cursorMs, endMs: totalDurationMs });
+    }
+
+    const sampleRate = source.sampleRate;
+    const channels = source.numberOfChannels;
+
+    let totalFrames = 0;
+    const frameRanges: Array<{ startFrame: number; length: number }> = [];
+    for (const seg of keptSegments) {
+      const startFrame = Math.min(source.length, Math.floor((seg.startMs / 1000) * sampleRate));
+      const endFrame = Math.min(source.length, Math.floor((seg.endMs / 1000) * sampleRate));
+      const length = Math.max(0, endFrame - startFrame);
+      if (length > 0) {
+        frameRanges.push({ startFrame, length });
+        totalFrames += length;
+      }
+    }
+
+    if (totalFrames === 0 || !this.audioContext) {
+      return source;
+    }
+
+    const dest = this.audioContext.createBuffer(channels, totalFrames, sampleRate);
+    let destOffset = 0;
+    for (const range of frameRanges) {
+      for (let ch = 0; ch < channels; ch++) {
+        const sourceData = source.getChannelData(ch);
+        const destData = dest.getChannelData(ch);
+        destData.set(sourceData.subarray(range.startFrame, range.startFrame + range.length), destOffset);
+      }
+      destOffset += range.length;
+    }
+
+    return dest;
+  }
+
+  /**
+   * 编码全部保留音频并返回 EncodedAudioChunk 列表
+   */
+  async getAllEncodedChunks(): Promise<{ chunk: EncodedAudioChunk; meta?: EncodedAudioChunkMetadata }[]> {
+    if (!this.processedBuffer) return [];
+
+    const buffer = this.processedBuffer;
+    const sampleRate = buffer.sampleRate;
+    const numberOfChannels = buffer.numberOfChannels;
+    const chunks: { chunk: EncodedAudioChunk; meta?: EncodedAudioChunkMetadata }[] = [];
+
+    return new Promise((resolve, reject) => {
+      const encoder = new AudioEncoder({
+        output: (chunk, meta) => {
+          chunks.push({ chunk, meta });
+        },
+        error: (e) => {
+          console.error('AudioEncoder error:', e);
+          reject(e);
+        },
+      });
+
+      encoder.configure({
+        codec: 'mp4a.40.2', // AAC-LC
+        sampleRate,
+        numberOfChannels,
+        bitrate: 192_000,
+      });
+
+      const SAMPLES_PER_CHUNK = 1024 * 8;
+      let offset = 0;
+      const totalSamples = buffer.length;
+
+      const processChunks = async () => {
         try {
-            const response = await fetch(this.config.videoUrl);
-            const arrayBuffer = await response.arrayBuffer();
+          while (offset < totalSamples) {
+            const length = Math.min(SAMPLES_PER_CHUNK, totalSamples - offset);
+            const timestampUs = Math.round((offset / sampleRate) * 1_000_000);
 
-            // 使用 AudioContext 解码（浏览器环境）
-            this.audioContext = new (window.AudioContext || (window as any).webkitAudioContext)();
-            if (!this.audioContext) {
-                throw new Error('AudioContext not supported');
+            const planarBuffer = new Float32Array(length * numberOfChannels);
+            for (let ch = 0; ch < numberOfChannels; ch++) {
+              const channelData = buffer.getChannelData(ch);
+              planarBuffer.set(channelData.subarray(offset, offset + length), ch * length);
             }
 
-            this.rawAudioBuffer = await this.audioContext.decodeAudioData(arrayBuffer);
+            const audioData = new AudioData({
+              format: 'f32-planar',
+              sampleRate,
+              numberOfFrames: length,
+              numberOfChannels,
+              timestamp: timestampUs,
+              data: planarBuffer,
+            });
 
-            // 处理剪辑 (Trim)
-            this.processedBuffer = this.processTrimRegions(this.rawAudioBuffer);
+            encoder.encode(audioData);
+            audioData.close();
 
-            return true;
-        } catch (error) {
-            console.warn('[AudioExtractor] Failed to decode audio:', error);
-            return false;
-        }
-    }
+            offset += length;
 
-    /**
-     * 根据 trimRegions 拼接音频
-     */
-    private processTrimRegions(source: AudioBuffer): AudioBuffer {
-        const trimRegions = this.config.trimRegions;
-
-        // 如果没有剪辑，直接返回原 Buffer
-        if (!trimRegions || trimRegions.length === 0) {
-            return source;
-        }
-
-        const sampleRate = source.sampleRate;
-        const channels = source.numberOfChannels;
-
-        // 1. 计算总长度
-        let totalFrames = 0;
-        for (const region of trimRegions) {
-            const startFrame = Math.floor((region.startMs / 1000) * sampleRate);
-            const endFrame = Math.floor((region.endMs / 1000) * sampleRate);
-            totalFrames += Math.max(0, endFrame - startFrame);
-        }
-
-        if (totalFrames === 0) return source;
-
-        // 2. 创建新的 AudioBuffer
-        const dest = this.audioContext!.createBuffer(channels, totalFrames, sampleRate);
-
-        // 3. 复制数据
-        let destOffset = 0;
-        for (const region of trimRegions) {
-            const startFrame = Math.floor((region.startMs / 1000) * sampleRate);
-            const endFrame = Math.floor((region.endMs / 1000) * sampleRate);
-            const length = Math.max(0, endFrame - startFrame);
-
-            if (length > 0) {
-                for (let channel = 0; channel < channels; channel++) {
-                    const sourceData = source.getChannelData(channel);
-                    const destData = dest.getChannelData(channel);
-
-                    // 性能优化的批量复制
-                    // 注意：subarray 不复制数据，set 才是复制
-                    const segment = sourceData.subarray(startFrame, startFrame + length);
-                    destData.set(segment, destOffset);
-                }
-                destOffset += length;
+            if (offset % (sampleRate * 5) < length) {
+              await new Promise((r) => setTimeout(r, 0));
             }
+          }
+
+          await encoder.flush();
+          encoder.close();
+          resolve(chunks);
+        } catch (e) {
+          reject(e);
         }
+      };
 
-        return dest;
+      void processChunks();
+    });
+  }
+
+  destroy(): void {
+    this.rawAudioBuffer = null;
+    this.processedBuffer = null;
+    if (this.audioContext && this.audioContext.state !== 'closed') {
+      void this.audioContext.close();
     }
-
-    /**
-     * 将处理后的 AudioBuffer 编码并写入 Muxer
-     * 使用严格的切片逻辑
-     */
-    async encode(muxer: any): Promise<void> {
-        if (!this.processedBuffer) return;
-
-        const buffer = this.processedBuffer;
-        const sampleRate = buffer.sampleRate;
-        const numberOfChannels = buffer.numberOfChannels;
-
-
-
-        return new Promise((resolve, reject) => {
-            // 1. 配置编码器
-            const encoder = new AudioEncoder({
-                output: (chunk, meta) => {
-                    muxer.addAudioChunk(chunk, meta).catch((e: any) => console.error('Muxer add audio error:', e));
-                },
-                error: (e) => {
-                    console.error('AudioEncoder error:', e);
-                    reject(e);
-                }
-            });
-
-            encoder.configure({
-                codec: 'mp4a.40.2', // AAC LC
-                sampleRate: sampleRate,
-                numberOfChannels: numberOfChannels,
-                bitrate: 128000,
-            });
-
-            // 2. 切片处理
-            // 每一帧音频通常 10ms - 20ms，这里用 1024 个采样点作为一个基础单位 (frame)
-            // WebCodecs 建议 chunk 包含完整的 PCM 帧，AAC 通常以 1024 采样点为一帧
-            const SAMPLES_PER_CHUNK = 1024 * 4; // 较大块以提高性能
-            let offset = 0;
-            const totalSamples = buffer.length;
-
-            // 准备 Planar Data
-            // AudioData 'f32-planar' 需要数据布局：[CH1 DATA][CH2 DATA]...
-
-            const processChunks = async () => {
-                try {
-                    while (offset < totalSamples) {
-                        const length = Math.min(SAMPLES_PER_CHUNK, totalSamples - offset);
-                        const timestampUs = (offset / sampleRate) * 1_000_000;
-
-                        // 构建 planar buffer
-                        const planarBuffer = new Float32Array(length * numberOfChannels);
-                        for (let ch = 0; ch < numberOfChannels; ch++) {
-                            const channelData = buffer.getChannelData(ch);
-                            // 复制该通道的切片到 massive buffer 正确位置
-                            // Planar 布局：Channel 1 占前 length，Channel 2 占后 length
-                            planarBuffer.set(channelData.subarray(offset, offset + length), ch * length);
-                        }
-
-                        const audioData = new AudioData({
-                            format: 'f32-planar',
-                            sampleRate: sampleRate,
-                            numberOfFrames: length,
-                            numberOfChannels: numberOfChannels,
-                            timestamp: timestampUs,
-                            data: planarBuffer
-                        });
-
-                        encoder.encode(audioData);
-                        audioData.close();
-
-                        offset += length;
-
-                        // 让出主线程防止卡死
-                        if (offset % (sampleRate * 5) < length) { // 每5秒休息一下
-                            await new Promise(r => setTimeout(r, 0));
-                        }
-                    }
-
-                    await encoder.flush();
-                    encoder.close();
-                    resolve();
-                } catch (e) {
-                    reject(e);
-                }
-            };
-
-            processChunks();
-        });
-    }
-
-    /**
-     * 预先编码音频并返回所有块，用于与视频交织写入
-     */
-    async getAllEncodedChunks(): Promise<{ chunk: EncodedAudioChunk; meta?: EncodedAudioChunkMetadata }[]> {
-        if (!this.processedBuffer) return [];
-
-        const buffer = this.processedBuffer;
-        const sampleRate = buffer.sampleRate;
-        const numberOfChannels = buffer.numberOfChannels;
-        const chunks: { chunk: EncodedAudioChunk; meta?: EncodedAudioChunkMetadata }[] = [];
-
-        return new Promise((resolve, reject) => {
-            const encoder = new AudioEncoder({
-                output: (chunk, meta) => {
-                    chunks.push({ chunk, meta });
-                },
-                error: (e) => {
-                    console.error('AudioEncoder error:', e);
-                    reject(e);
-                }
-            });
-
-            encoder.configure({
-                codec: 'mp4a.40.2',
-                sampleRate: sampleRate,
-                numberOfChannels: numberOfChannels,
-                bitrate: 128000,
-            });
-
-            const SAMPLES_PER_CHUNK = 1024 * 4;
-            let offset = 0;
-            const totalSamples = buffer.length;
-
-            const processChunks = async () => {
-                try {
-                    while (offset < totalSamples) {
-                        const length = Math.min(SAMPLES_PER_CHUNK, totalSamples - offset);
-                        const timestampUs = (offset / sampleRate) * 1_000_000;
-
-                        const planarBuffer = new Float32Array(length * numberOfChannels);
-                        for (let ch = 0; ch < numberOfChannels; ch++) {
-                            const channelData = buffer.getChannelData(ch);
-                            planarBuffer.set(channelData.subarray(offset, offset + length), ch * length);
-                        }
-
-                        const audioData = new AudioData({
-                            format: 'f32-planar',
-                            sampleRate: sampleRate,
-                            numberOfFrames: length,
-                            numberOfChannels: numberOfChannels,
-                            timestamp: timestampUs,
-                            data: planarBuffer
-                        });
-
-                        encoder.encode(audioData);
-                        audioData.close();
-
-                        offset += length;
-
-                        if (offset % (sampleRate * 5) < length) {
-                            await new Promise(r => setTimeout(r, 0));
-                        }
-                    }
-
-                    await encoder.flush();
-                    encoder.close();
-                    resolve(chunks);
-                } catch (e) {
-                    reject(e);
-                }
-            };
-
-            processChunks();
-        });
-    }
-
-    destroy() {
-        this.rawAudioBuffer = null;
-        this.processedBuffer = null;
-        if (this.audioContext && this.audioContext.state !== 'closed') {
-            this.audioContext.close();
-        }
-    }
+    this.audioContext = null;
+  }
 }
