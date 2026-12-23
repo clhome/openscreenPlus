@@ -9,6 +9,7 @@
     "build": "npm run build:native && tsc && vite build && electron-builder",
     "lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
     "preview": "vite preview",
+    "release": "node release.mjs",
     "build:mac": "npm run build:native && tsc && vite build && electron-builder --mac",
     "build:win": "npm run build:native && tsc && vite build && electron-builder --win",
     "build:linux": "npm run build:native && tsc && vite build && electron-builder --linux"
