@@ -46,7 +46,8 @@ export class VideoExporter {
   private audioExtractor: AudioExtractor | null = null;
   private cancelled = false;
   private encodeQueue = 0;
-  private readonly MAX_ENCODE_QUEUE = 48;
+  private readonly MAX_ENCODE_QUEUE = 32;
+  private wakeEncodeSlot: (() => void) | null = null;
   private videoDescription: Uint8Array | undefined;
   private videoColorSpace: VideoColorSpaceInit | undefined;
   private muxingPromises: Promise<void>[] = [];
@@ -228,12 +229,21 @@ export class VideoExporter {
       let isDecoderFlushed = false;
       const pendingFrames: VideoFrame[] = [];
       let wakePump: (() => void) | null = null;
+      let wakeDecodeSlot: (() => void) | null = null;
       let firstFrameTimeUs: number | null = null;
 
       const notifyPump = () => {
         if (wakePump) {
           const fn = wakePump;
           wakePump = null;
+          fn();
+        }
+      };
+
+      const notifyDecodeSlot = () => {
+        if (wakeDecodeSlot && ((decoder ? decoder.decodeQueueSize : 0) + pendingFrames.length) < 24) {
+          const fn = wakeDecodeSlot;
+          wakeDecodeSlot = null;
           fn();
         }
       };
@@ -333,18 +343,20 @@ export class VideoExporter {
             }
 
             if (inSegment && this.renderer && this.encoder) {
-              try {
-                await this.renderer.renderFrame(frame, mappedTime * 1_000_000);
-                const expectedFrames = Math.floor(mappedTime * configFrameRate) + 1;
-                const framesToPush = expectedFrames - processedFrames;
+              const expectedFrames = Math.floor(mappedTime * configFrameRate) + 1;
+              const framesToPush = expectedFrames - processedFrames;
 
-                if (framesToPush > 0) {
+              if (framesToPush > 0) {
+                try {
+                  await this.renderer.renderFrame(frame, mappedTime * 1_000_000);
                   const canvas = this.renderer.getCanvas();
                   const keyFrameInterval = Math.max(30, configFrameRate * 2);
 
                   for (let i = 0; i < framesToPush; i++) {
-                    while (this.encodeQueue > this.MAX_ENCODE_QUEUE && !this.cancelled) {
-                      await new Promise((r) => setTimeout(r, 1));
+                    while (this.encodeQueue >= this.MAX_ENCODE_QUEUE && !this.cancelled) {
+                      await new Promise<void>((r) => {
+                        this.wakeEncodeSlot = r;
+                      });
                     }
                     if (this.cancelled) break;
 
@@ -376,17 +388,23 @@ export class VideoExporter {
                       });
                     }
                   }
+                } catch (e) {
+                  console.error('[VideoExporter] Frame render/encode error:', e);
                 }
-              } catch (e) {
-                console.error('[VideoExporter] Frame render/encode error:', e);
               }
             }
             frame.close();
+            notifyDecodeSlot();
           }
 
           if (this.cancelled) {
             for (const f of pendingFrames) f.close();
             pendingFrames.length = 0;
+            if (wakeDecodeSlot) {
+              const fn = wakeDecodeSlot;
+              wakeDecodeSlot = null;
+              fn();
+            }
             await this.muxer?.abort();
             resolve({ success: false, error: 'Export cancelled' });
             return;
@@ -456,6 +474,14 @@ export class VideoExporter {
           }
         },
         getDecodeQueueSize: () => (decoder ? decoder.decodeQueueSize : 0) + pendingFrames.length,
+        waitForDecodeSlot: () =>
+          new Promise<void>((r) => {
+            if (this.cancelled || ((decoder ? decoder.decodeQueueSize : 0) + pendingFrames.length) < 24) {
+              r();
+            } else {
+              wakeDecodeSlot = r;
+            }
+          }),
       });
     });
   }
@@ -689,6 +715,7 @@ export class VideoExporter {
         height: this.config.height,
         bitrate: this.config.bitrate,
         framerate: this.config.frameRate,
+        // quality 模式禁止编码器主动丢帧（realtime 模式会在码率波动时直接丢帧导致画面卡顿）
         latencyMode: 'quality',
         bitrateMode: 'variable',
         hardwareAcceleration: 'prefer-hardware',
@@ -754,10 +781,20 @@ export class VideoExporter {
 
         this.muxingPromises.push(muxingPromise);
         this.encodeQueue--;
+        if (this.wakeEncodeSlot && this.encodeQueue < this.MAX_ENCODE_QUEUE) {
+          const wake = this.wakeEncodeSlot;
+          this.wakeEncodeSlot = null;
+          wake();
+        }
       },
       error: (error) => {
         console.error('[VideoExporter] Encoder error:', error);
         this.cancelled = true;
+        if (this.wakeEncodeSlot) {
+          const wake = this.wakeEncodeSlot;
+          this.wakeEncodeSlot = null;
+          wake();
+        }
       },
     });
 
@@ -820,6 +857,11 @@ export class VideoExporter {
 
   cancel(): void {
     this.cancelled = true;
+    if (this.wakeEncodeSlot) {
+      const wake = this.wakeEncodeSlot;
+      this.wakeEncodeSlot = null;
+      wake();
+    }
     void this.muxer?.abort();
     this.cleanup();
   }

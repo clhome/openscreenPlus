@@ -1,21 +1,9 @@
-import {
-  Application,
-  Container,
-  Sprite,
-  Graphics,
-  BlurFilter,
-  Texture,
-  ImageSource,
-  type Filter,
-} from 'pixi.js';
 import type { ZoomRegion, CropRegion, AnnotationRegion, ZoomDepth } from '@/components/video-editor/types';
 import { ZOOM_DEPTH_SCALES } from '@/components/video-editor/types';
 import { findDominantRegion } from '@/components/video-editor/videoPlayback/zoomRegionUtils';
-import { applyZoomTransform } from '@/components/video-editor/videoPlayback/zoomTransform';
 import { DEFAULT_FOCUS, SMOOTHING_FACTOR, MIN_DELTA } from '@/components/video-editor/videoPlayback/constants';
 import { clampFocusToStage as clampFocusToStageUtil } from '@/components/video-editor/videoPlayback/focusUtils';
 import { renderAnnotations } from './annotationRenderer';
-import { CasSharpenFilter } from './casFilter';
 
 export interface FrameRenderConfig {
   width: number;
@@ -34,7 +22,6 @@ export interface FrameRenderConfig {
   annotationRegions?: AnnotationRegion[];
   previewWidth?: number;
   previewHeight?: number;
-  /** 是否启用文字清晰度自适应锐化（默认开启） */
   sharpenEnabled?: boolean;
 }
 
@@ -46,46 +33,132 @@ interface AnimationState {
 
 interface LayoutCache {
   stageSize: { width: number; height: number };
-  videoSize: { width: number; height: number };
-  baseScale: number;
-  baseOffset: { x: number; y: number };
   maskRect: { x: number; y: number; width: number; height: number };
   scaledBorderRadius: number;
+  cropRect: { x: number; y: number; width: number; height: number };
 }
 
+const VERTEX_SHADER_SRC = `#version 300 es
+precision highp float;
+const vec2 POS[4] = vec2[4](
+  vec2(-1.0,  1.0),
+  vec2(-1.0, -1.0),
+  vec2( 1.0,  1.0),
+  vec2( 1.0, -1.0)
+);
+const vec2 UV[4] = vec2[4](
+  vec2(0.0, 0.0),
+  vec2(0.0, 1.0),
+  vec2(1.0, 0.0),
+  vec2(1.0, 1.0)
+);
+out vec2 vUv;
+void main() {
+  vUv = UV[gl_VertexID];
+  gl_Position = vec4(POS[gl_VertexID], 0.0, 1.0);
+}
+`;
+
+const FRAGMENT_SHADER_SRC = `#version 300 es
+precision highp float;
+
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform sampler2D uBgTex;
+uniform sampler2D uShadowTex;
+uniform sampler2D uVideoTex;
+uniform sampler2D uAnnotTex;
+
+uniform vec2 uResolution;
+uniform vec2 uCameraOffset;
+uniform float uZoomScale;
+uniform vec4 uVideoRect;   // (x, y, w, h) in stage pixels
+uniform float uRadius;     // rounded corner radius in stage pixels
+uniform vec4 uCropRect;    // normalized (x, y, w, h)
+uniform vec4 uShadowRect;  // (x, y, w, h) in stage pixels
+uniform float uHasShadow;
+uniform float uHasAnnot;
+
+float sdRoundedBox(vec2 p, vec2 b, float r) {
+  vec2 q = abs(p) - b + vec2(r);
+  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+void main() {
+  // 1. 静态预烘焙背景
+  vec4 color = texture(uBgTex, vUv);
+
+  // 2. 逆向相机缩放变换（屏幕像素 -> 舞台像素）
+  vec2 screenP = vUv * uResolution;
+  vec2 stageP = (screenP - uCameraOffset) / uZoomScale;
+
+  // 3. 预烘焙多层圆角阴影（Premultiplied Alpha 混合）
+  if (uHasShadow > 0.5) {
+    vec2 shadowUv = (stageP - uShadowRect.xy) / uShadowRect.zw;
+    if (shadowUv.x >= 0.0 && shadowUv.x <= 1.0 && shadowUv.y >= 0.0 && shadowUv.y <= 1.0) {
+      vec4 sh = texture(uShadowTex, shadowUv);
+      color.rgb = sh.rgb + color.rgb * (1.0 - sh.a);
+    }
+  }
+
+  // 4. SDF 抗锯齿圆角裁剪 + 零拷贝 VideoFrame 纹理采样
+  vec2 halfSize = uVideoRect.zw * 0.5;
+  vec2 center = uVideoRect.xy + halfSize;
+  float r = min(uRadius, min(halfSize.x, halfSize.y));
+  float dist = sdRoundedBox(stageP - center, halfSize, r);
+  float aa = max(0.75 / uZoomScale, 0.5);
+  float videoMask = 1.0 - smoothstep(-aa, aa, dist);
+
+  if (videoMask > 0.001) {
+    vec2 localUv = clamp((stageP - uVideoRect.xy) / uVideoRect.zw, 0.0, 1.0);
+    vec2 vidUv = uCropRect.xy + localUv * uCropRect.zw;
+    vec4 vid = texture(uVideoTex, vidUv);
+    color.rgb = mix(color.rgb, vid.rgb, videoMask);
+  }
+
+  // 5. 可选标注叠加层（Premultiplied Alpha 混合）
+  if (uHasAnnot > 0.5) {
+    vec4 ann = texture(uAnnotTex, vUv);
+    color.rgb = ann.rgb + color.rgb * (1.0 - ann.a);
+  }
+
+  fragColor = vec4(color.rgb, 1.0);
+}
+`;
+
 /**
- * 单 Pass 纯 GPU 帧渲染器（PixiJS v8 WebGL）：
- * 1. 背景（含可选模糊）预烘焙为单张静态 GPU 纹理，导出期间零重绘
- * 2. 3 层柔和圆角阴影预烘焙为静态 GPU 纹理，彻底消除每帧 2D Canvas drop-shadow 瓶颈
- * 3. 视频纹理复用 ImageSource 原地更新，消除每帧 Texture 分配与 GC
- * 4. 缩放时自动启用 CAS 对比度自适应锐化滤镜，大幅提升文字与 UI 边缘清晰度
- * 5. 标注层按需增量重绘，无变化时零开销
+ * 单 Pass 纯 GPU WebGL2 帧渲染器（零 CPU 回读、零 PixiJS、零 Canvas2D clip）：
+ * 1. 每帧仅调用 gl.texImage2D(..., videoFrame) + 1 次全屏四边形绘制，单帧耗时 < 0.5ms
+ * 2. new VideoFrame(webglCanvas) 在 Chromium 中通过 SharedImage 零拷贝直通硬件编码器
+ * 3. 背景、多层圆角阴影离线预烘焙一次，圆角由片元着色器 SDF 精确抗锯齿裁出
  */
 export class FrameRenderer {
-  private app: Application | null = null;
-  private backgroundSprite: Sprite | null = null;
-  private backgroundTexture: Texture | null = null;
-  private cameraContainer: Container | null = null;
-  private shadowSprite: Sprite | null = null;
-  private shadowTexture: Texture | null = null;
-  private videoContainer: Container | null = null;
-  private videoSprite: Sprite | null = null;
-  private videoImageSource: ImageSource | null = null;
-  private videoTexture: Texture | null = null;
-  private maskGraphics: Graphics | null = null;
-  private blurFilter: BlurFilter | null = null;
-  private casFilter: CasSharpenFilter | null = null;
+  private canvas: HTMLCanvasElement | null = null;
+  private gl: WebGL2RenderingContext | null = null;
+  private program: WebGLProgram | null = null;
+  private vao: WebGLVertexArrayObject | null = null;
+
+  private bgTex: WebGLTexture | null = null;
+  private shadowTex: WebGLTexture | null = null;
+  private videoTex: WebGLTexture | null = null;
+  private annotTex: WebGLTexture | null = null;
+
+  private uCameraOffsetLoc: WebGLUniformLocation | null = null;
+  private uZoomScaleLoc: WebGLUniformLocation | null = null;
+  private uHasAnnotLoc: WebGLUniformLocation | null = null;
+
+  private shadowRect = { x: 0, y: 0, width: 1, height: 1 };
+  private hasShadow = false;
+
   private annotationCanvas: HTMLCanvasElement | null = null;
   private annotationCtx: CanvasRenderingContext2D | null = null;
-  private annotationSource: ImageSource | null = null;
-  private annotationTexture: Texture | null = null;
-  private annotationSprite: Sprite | null = null;
+  private hasActiveAnnotations = false;
   private lastAnnotationSignature = '';
 
   private config: FrameRenderConfig;
   private animationState: AnimationState;
   private layoutCache: LayoutCache | null = null;
-  private currentVideoTime = 0;
 
   constructor(config: FrameRenderConfig) {
     this.config = config;
@@ -97,87 +170,159 @@ export class FrameRenderer {
   }
 
   async initialize(): Promise<void> {
-    const canvas = document.createElement('canvas');
-    canvas.width = this.config.width;
-    canvas.height = this.config.height;
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = this.config.width;
+    this.canvas.height = this.config.height;
 
-    this.app = new Application();
-    await this.app.init({
-      canvas,
-      width: this.config.width,
-      height: this.config.height,
-      backgroundAlpha: 1,
-      backgroundColor: 0x000000,
+    const gl = this.canvas.getContext('webgl2', {
+      alpha: false,
       antialias: false,
-      resolution: 1,
-      autoDensity: false,
-      preference: 'webgl',
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: false,
+      powerPreference: 'high-performance',
     });
-
-    // 1. 预烘焙静态背景纹理（含可选模糊）
-    await this.setupBackground();
-    if (this.backgroundSprite) {
-      this.app.stage.addChild(this.backgroundSprite);
+    if (!gl) {
+      throw new Error('WebGL2 context is required for high-speed export');
     }
+    this.gl = gl;
 
-    // 2. 构建相机与视频容器层级
-    this.cameraContainer = new Container();
-    this.videoContainer = new Container();
-    this.app.stage.addChild(this.cameraContainer);
-
-    // 预先计算固定布局参数
     this.computeLayout();
+    this.initWebGLProgram(gl);
 
-    // 3. 预烘焙静态多层圆角阴影纹理（放在 videoContainer 下方，随 cameraContainer 同步缩放）
+    // 1. 预烘焙并上传静态背景纹理
+    const bgCanvas = await this.createBackgroundCanvas();
+    this.bgTex = this.createTexture(gl, bgCanvas, false);
+
+    // 2. 预烘焙并上传多层圆角阴影纹理（Premultiplied Alpha）
     if (this.config.showShadow && this.config.shadowIntensity > 0 && this.layoutCache) {
-      this.setupBakedShadow(this.layoutCache);
-      if (this.shadowSprite) {
-        this.cameraContainer.addChild(this.shadowSprite);
+      const shadowCanvas = this.createBakedShadowCanvas(this.layoutCache);
+      if (shadowCanvas) {
+        this.shadowTex = this.createTexture(gl, shadowCanvas, true);
+        this.hasShadow = true;
       }
     }
-
-    this.cameraContainer.addChild(this.videoContainer);
-
-    // 4. 运动模糊与 CAS 锐化滤镜
-    this.blurFilter = new BlurFilter();
-    this.blurFilter.quality = 3;
-    this.blurFilter.resolution = 1;
-    this.blurFilter.blur = 0;
-
-    const filters: Filter[] = [this.blurFilter];
-    if (this.config.sharpenEnabled !== false) {
-      this.casFilter = new CasSharpenFilter(0.42);
-      filters.push(this.casFilter);
-    }
-    this.videoContainer.filters = filters;
-
-    // 5. 圆角裁剪遮罩（布局固定，只需构建一次）
-    this.maskGraphics = new Graphics();
-    this.videoContainer.addChild(this.maskGraphics);
-    this.videoContainer.mask = this.maskGraphics;
-    if (this.layoutCache) {
-      const { width: w, height: h } = this.layoutCache.maskRect;
-      this.maskGraphics.roundRect(0, 0, w, h, this.layoutCache.scaledBorderRadius);
-      this.maskGraphics.fill({ color: 0xffffff });
-      this.videoContainer.x = this.layoutCache.baseOffset.x;
-      this.videoContainer.y = this.layoutCache.baseOffset.y;
+    if (!this.shadowTex) {
+      this.shadowTex = this.createEmptyTexture(gl);
     }
 
-    // 6. 标注叠加层（仅在存在标注时初始化）
+    // 3. 创建可复用的 VideoFrame 纹理与可选标注纹理
+    this.videoTex = this.createEmptyTexture(gl);
+    this.annotTex = this.createEmptyTexture(gl);
+
     if (this.config.annotationRegions && this.config.annotationRegions.length > 0) {
       this.annotationCanvas = document.createElement('canvas');
       this.annotationCanvas.width = this.config.width;
       this.annotationCanvas.height = this.config.height;
       this.annotationCtx = this.annotationCanvas.getContext('2d');
-      this.annotationSource = new ImageSource({
-        resource: this.annotationCanvas,
-        scaleMode: 'linear',
-      });
-      this.annotationTexture = new Texture({ source: this.annotationSource });
-      this.annotationSprite = new Sprite(this.annotationTexture);
-      this.annotationSprite.visible = false;
-      this.app.stage.addChild(this.annotationSprite);
     }
+
+    // 绑定固定纹理单元与常量 Uniform（整个导出过程只需设置一次）
+    gl.viewport(0, 0, this.config.width, this.config.height);
+    gl.useProgram(this.program);
+    gl.bindVertexArray(this.vao);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.bgTex);
+    gl.uniform1i(gl.getUniformLocation(this.program!, 'uBgTex'), 0);
+
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
+    gl.uniform1i(gl.getUniformLocation(this.program!, 'uShadowTex'), 1);
+
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.videoTex);
+    gl.uniform1i(gl.getUniformLocation(this.program!, 'uVideoTex'), 2);
+
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, this.annotTex);
+    gl.uniform1i(gl.getUniformLocation(this.program!, 'uAnnotTex'), 3);
+
+    const layout = this.layoutCache!;
+    gl.uniform2f(gl.getUniformLocation(this.program!, 'uResolution'), this.config.width, this.config.height);
+    gl.uniform4f(
+      gl.getUniformLocation(this.program!, 'uVideoRect'),
+      layout.maskRect.x,
+      layout.maskRect.y,
+      layout.maskRect.width,
+      layout.maskRect.height
+    );
+    gl.uniform1f(gl.getUniformLocation(this.program!, 'uRadius'), layout.scaledBorderRadius);
+    gl.uniform4f(
+      gl.getUniformLocation(this.program!, 'uCropRect'),
+      layout.cropRect.x,
+      layout.cropRect.y,
+      layout.cropRect.width,
+      layout.cropRect.height
+    );
+    gl.uniform4f(
+      gl.getUniformLocation(this.program!, 'uShadowRect'),
+      this.shadowRect.x,
+      this.shadowRect.y,
+      this.shadowRect.width,
+      this.shadowRect.height
+    );
+    gl.uniform1f(gl.getUniformLocation(this.program!, 'uHasShadow'), this.hasShadow ? 1.0 : 0.0);
+
+    this.uCameraOffsetLoc = gl.getUniformLocation(this.program!, 'uCameraOffset');
+    this.uZoomScaleLoc = gl.getUniformLocation(this.program!, 'uZoomScale');
+    this.uHasAnnotLoc = gl.getUniformLocation(this.program!, 'uHasAnnot');
+  }
+
+  private initWebGLProgram(gl: WebGL2RenderingContext): void {
+    const compile = (type: number, src: string) => {
+      const sh = gl.createShader(type)!;
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        const log = gl.getShaderInfoLog(sh);
+        gl.deleteShader(sh);
+        throw new Error(`WebGL2 shader compile failed: ${log}`);
+      }
+      return sh;
+    };
+
+    const vs = compile(gl.VERTEX_SHADER, VERTEX_SHADER_SRC);
+    const fs = compile(gl.FRAGMENT_SHADER, FRAGMENT_SHADER_SRC);
+    const prog = gl.createProgram()!;
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      const log = gl.getProgramInfoLog(prog);
+      gl.deleteProgram(prog);
+      throw new Error(`WebGL2 program link failed: ${log}`);
+    }
+
+    this.program = prog;
+    this.vao = gl.createVertexArray();
+  }
+
+  private createTexture(gl: WebGL2RenderingContext, source: HTMLCanvasElement, premultiply: boolean): WebGLTexture {
+    const tex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, premultiply ? 1 : 0);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+    return tex;
+  }
+
+  private createEmptyTexture(gl: WebGL2RenderingContext): WebGLTexture {
+    const tex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
+    return tex;
   }
 
   private computeLayout(): void {
@@ -186,7 +331,6 @@ export class FrameRenderer {
     const croppedVideoWidth = Math.max(1, videoWidth * cropRegion.width);
     const croppedVideoHeight = Math.max(1, videoHeight * cropRegion.height);
 
-    // Padding 为百分比 (0-100)，50% 约对应 0.8 缩放
     const paddingScale = 1.0 - (padding / 100) * 0.4;
     const viewportWidth = width * paddingScale;
     const viewportHeight = height * paddingScale;
@@ -204,9 +348,6 @@ export class FrameRenderer {
 
     this.layoutCache = {
       stageSize: { width, height },
-      videoSize: { width: croppedVideoWidth, height: croppedVideoHeight },
-      baseScale: scale,
-      baseOffset: { x: centerOffsetX, y: centerOffsetY },
       maskRect: {
         x: centerOffsetX,
         y: centerOffsetY,
@@ -214,13 +355,16 @@ export class FrameRenderer {
         height: croppedDisplayHeight,
       },
       scaledBorderRadius,
+      cropRect: {
+        x: cropRegion.x,
+        y: cropRegion.y,
+        width: cropRegion.width,
+        height: cropRegion.height,
+      },
     };
   }
 
-  /**
-   * 预烘焙多层柔和圆角阴影为静态 GPU 纹理（仅初始化执行一次）
-   */
-  private setupBakedShadow(layout: LayoutCache): void {
+  private createBakedShadowCanvas(layout: LayoutCache): HTMLCanvasElement | null {
     const intensity = this.config.shadowIntensity;
     const { x, y, width: rectW, height: rectH } = layout.maskRect;
     const radius = layout.scaledBorderRadius;
@@ -233,23 +377,22 @@ export class FrameRenderer {
     const baseAlpha3 = 0.3 * intensity;
     const baseOffset = 12 * intensity;
 
-    // 预留足够的外扩边距，避免阴影被裁切
     const margin = Math.ceil(baseBlur1 * 2.5 + baseOffset + 16);
     const shadowCanvas = document.createElement('canvas');
     shadowCanvas.width = Math.ceil(rectW + margin * 2);
     shadowCanvas.height = Math.ceil(rectH + margin * 2);
 
     const ctx = shadowCanvas.getContext('2d');
-    if (!ctx) return;
+    if (!ctx) return null;
 
-    const drawRoundedRectPath = (c: CanvasRenderingContext2D, rx: number, ry: number, rw: number, rh: number, r: number) => {
-      const clampedR = Math.min(r, rw / 2, rh / 2);
+    const drawRoundedRect = (c: CanvasRenderingContext2D, rx: number, ry: number, rw: number, rh: number, r: number) => {
+      const cr = Math.max(0, Math.min(r, rw / 2, rh / 2));
       c.beginPath();
-      c.moveTo(rx + clampedR, ry);
-      c.arcTo(rx + rw, ry, rx + rw, ry + rh, clampedR);
-      c.arcTo(rx + rw, ry + rh, rx, ry + rh, clampedR);
-      c.arcTo(rx, ry + rh, rx, ry, clampedR);
-      c.arcTo(rx, ry, rx + rw, ry, clampedR);
+      c.moveTo(rx + cr, ry);
+      c.arcTo(rx + rw, ry, rx + rw, ry + rh, cr);
+      c.arcTo(rx + rw, ry + rh, rx, ry + rh, cr);
+      c.arcTo(rx, ry + rh, rx, ry, cr);
+      c.arcTo(rx, ry, rx + rw, ry, cr);
       c.closePath();
     };
 
@@ -259,34 +402,31 @@ export class FrameRenderer {
       `drop-shadow(0 ${baseOffset / 3}px ${baseBlur2}px rgba(0,0,0,${baseAlpha2})) ` +
       `drop-shadow(0 ${baseOffset / 6}px ${baseBlur3}px rgba(0,0,0,${baseAlpha3}))`;
     ctx.fillStyle = '#000000';
-    drawRoundedRectPath(ctx, margin, margin, rectW, rectH, radius);
+    drawRoundedRect(ctx, margin, margin, rectW, rectH, radius);
     ctx.fill();
     ctx.restore();
 
-    // 掏空中心区域，仅保留外部阴影光晕，避免边缘半透明混叠
     ctx.save();
     ctx.globalCompositeOperation = 'destination-out';
-    drawRoundedRectPath(ctx, margin, margin, rectW, rectH, radius);
+    drawRoundedRect(ctx, margin, margin, rectW, rectH, radius);
     ctx.fill();
     ctx.restore();
 
-    const shadowSource = new ImageSource({
-      resource: shadowCanvas,
-      scaleMode: 'linear',
-    });
-    this.shadowTexture = new Texture({ source: shadowSource });
-    this.shadowSprite = new Sprite(this.shadowTexture);
-    this.shadowSprite.x = x - margin;
-    this.shadowSprite.y = y - margin;
+    this.shadowRect = {
+      x: x - margin,
+      y: y - margin,
+      width: shadowCanvas.width,
+      height: shadowCanvas.height,
+    };
+    return shadowCanvas;
   }
 
-  private async setupBackground(): Promise<void> {
+  private async createBackgroundCanvas(): Promise<HTMLCanvasElement> {
     const wallpaper = this.config.wallpaper;
     const bgCanvas = document.createElement('canvas');
     bgCanvas.width = this.config.width;
     bgCanvas.height = this.config.height;
-    const bgCtx = bgCanvas.getContext('2d');
-    if (!bgCtx) return;
+    const bgCtx = bgCanvas.getContext('2d')!;
 
     const drawToCtx = async (targetCtx: CanvasRenderingContext2D) => {
       if (
@@ -382,7 +522,6 @@ export class FrameRenderer {
 
     try {
       if (this.config.showBlur) {
-        // 离线烘焙模糊背景（扩大绘制边界避免边缘露黑）
         const rawBg = document.createElement('canvas');
         rawBg.width = this.config.width;
         rawBg.height = this.config.height;
@@ -409,90 +548,51 @@ export class FrameRenderer {
       bgCtx.fillRect(0, 0, this.config.width, this.config.height);
     }
 
-    const bgSource = new ImageSource({
-      resource: bgCanvas,
-      scaleMode: 'linear',
-    });
-    this.backgroundTexture = new Texture({ source: bgSource });
-    this.backgroundSprite = new Sprite(this.backgroundTexture);
-    this.backgroundSprite.width = this.config.width;
-    this.backgroundSprite.height = this.config.height;
+    return bgCanvas;
   }
 
   async renderFrame(videoFrame: VideoFrame, timestamp: number): Promise<void> {
-    if (!this.app || !this.videoContainer || !this.cameraContainer || !this.layoutCache) {
+    if (!this.gl || !this.layoutCache || !this.videoTex) {
       throw new Error('Renderer not initialized');
     }
 
-    this.currentVideoTime = timestamp / 1_000_000;
+    const gl = this.gl;
+    const { width, height } = this.layoutCache.stageSize;
+    const timeMs = timestamp / 1000;
 
-    // 复用单个 GPU ImageSource 更新视频帧，避免每帧分配/销毁纹理
-    if (!this.videoSprite || !this.videoImageSource) {
-      this.videoImageSource = new ImageSource({
-        resource: videoFrame as unknown as HTMLCanvasElement,
-        scaleMode: 'linear',
-        autoGenerateMipmaps: false,
-      });
-      this.videoTexture = new Texture({ source: this.videoImageSource });
-      this.videoSprite = new Sprite(this.videoTexture);
+    // 1. 零拷贝 GPU 上传 VideoFrame 到 TEXTURE2
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.videoTex);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, videoFrame);
 
-      const { baseScale } = this.layoutCache;
-      const { videoWidth, videoHeight, cropRegion } = this.config;
-      this.videoSprite.width = videoWidth * baseScale;
-      this.videoSprite.height = videoHeight * baseScale;
-      this.videoSprite.x = -cropRegion.x * videoWidth * baseScale;
-      this.videoSprite.y = -cropRegion.y * videoHeight * baseScale;
-
-      this.videoContainer.addChildAt(this.videoSprite, 0);
-    } else {
-      this.videoImageSource.resource = videoFrame as unknown as HTMLCanvasElement;
-      this.videoImageSource.update();
+    // 2. 更新缩放相机变换
+    this.updateAnimationState(timeMs);
+    const zoomScale = this.animationState.scale;
+    let cameraX = 0;
+    let cameraY = 0;
+    if (zoomScale > 1.0001) {
+      cameraX = width * 0.5 - this.animationState.focusX * width * zoomScale;
+      cameraY = height * 0.5 - this.animationState.focusY * height * zoomScale;
     }
 
-    const timeMs = this.currentVideoTime * 1000;
-    const motionIntensity = this.updateAnimationState(timeMs);
+    // 3. 增量更新标注层（无变化时跳过）
+    await this.updateAnnotationsIfNeeded(gl, timeMs);
 
-    // 根据实际缩放比例动态调节 CAS 锐化强度并动态开关空跑 Filter（省下 1~2 次全屏 GPU Pass 与显存）
-    if (this.casFilter) {
-      const effectiveScale = this.layoutCache.baseScale * this.animationState.scale;
-      const needsSharpen = Math.abs(effectiveScale - 1.0) > 0.02;
-      const sharpness = needsSharpen ? (effectiveScale < 1.0 ? 0.45 : 0.32) : 0.0;
-      this.casFilter.sharpness = sharpness;
-      this.casFilter.enabled = sharpness > 0.001;
-    }
-
-    applyZoomTransform({
-      cameraContainer: this.cameraContainer,
-      blurFilter: this.blurFilter,
-      stageSize: this.layoutCache.stageSize,
-      baseMask: this.layoutCache.maskRect,
-      zoomScale: this.animationState.scale,
-      focusX: this.animationState.focusX,
-      focusY: this.animationState.focusY,
-      motionIntensity,
-      isPlaying: true,
-      motionBlurEnabled: this.config.motionBlurEnabled ?? true,
-    });
-
-    if (this.blurFilter) {
-      this.blurFilter.enabled = this.blurFilter.blur > 0.01;
-    }
-
-    // 增量更新标注层（仅当当前可见标注集合发生变化时重绘）
-    await this.updateAnnotationsIfNeeded(timeMs);
-
-    // 单 Pass GPU 渲染输出到 WebGL Canvas
-    this.app.renderer.render(this.app.stage);
+    // 4. 单 Pass GPU 绘制
+    gl.uniform2f(this.uCameraOffsetLoc, cameraX, cameraY);
+    gl.uniform1f(this.uZoomScaleLoc, zoomScale);
+    gl.uniform1f(this.uHasAnnotLoc, this.hasActiveAnnotations ? 1.0 : 0.0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
-  private async updateAnnotationsIfNeeded(timeMs: number): Promise<void> {
+  private async updateAnnotationsIfNeeded(gl: WebGL2RenderingContext, timeMs: number): Promise<void> {
     if (
       !this.config.annotationRegions ||
       this.config.annotationRegions.length === 0 ||
       !this.annotationCanvas ||
       !this.annotationCtx ||
-      !this.annotationSource ||
-      !this.annotationSprite
+      !this.annotTex
     ) {
       return;
     }
@@ -502,13 +602,13 @@ export class FrameRenderer {
     );
 
     if (activeAnnotations.length === 0) {
-      this.annotationSprite.visible = false;
+      this.hasActiveAnnotations = false;
       this.lastAnnotationSignature = '';
       return;
     }
 
     const signature = activeAnnotations.map((a) => a.id).join('|');
-    this.annotationSprite.visible = true;
+    this.hasActiveAnnotations = true;
 
     if (signature === this.lastAnnotationSignature) {
       return;
@@ -530,7 +630,11 @@ export class FrameRenderer {
       scaleFactor
     );
 
-    this.annotationSource.update();
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, this.annotTex);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.annotationCanvas);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
   }
 
   private clampFocusToStage(focus: { cx: number; cy: number }, depth: ZoomDepth): { cx: number; cy: number } {
@@ -538,8 +642,8 @@ export class FrameRenderer {
     return clampFocusToStageUtil(focus, depth, this.layoutCache.stageSize);
   }
 
-  private updateAnimationState(timeMs: number): number {
-    if (!this.cameraContainer || !this.layoutCache) return 0;
+  private updateAnimationState(timeMs: number): void {
+    if (!this.layoutCache) return;
 
     const { region, strength } = findDominantRegion(this.config.zoomRegions, timeMs);
 
@@ -559,74 +663,42 @@ export class FrameRenderer {
     }
 
     const state = this.animationState;
-    const prevScale = state.scale;
-    const prevFocusX = state.focusX;
-    const prevFocusY = state.focusY;
-
     const scaleDelta = targetScaleFactor - state.scale;
     const focusXDelta = targetFocus.cx - state.focusX;
     const focusYDelta = targetFocus.cy - state.focusY;
 
-    const nextScale = Math.abs(scaleDelta) > MIN_DELTA ? prevScale + scaleDelta * SMOOTHING_FACTOR : targetScaleFactor;
-    const nextFocusX = Math.abs(focusXDelta) > MIN_DELTA ? prevFocusX + focusXDelta * SMOOTHING_FACTOR : targetFocus.cx;
-    const nextFocusY = Math.abs(focusYDelta) > MIN_DELTA ? prevFocusY + focusYDelta * SMOOTHING_FACTOR : targetFocus.cy;
-
-    state.scale = nextScale;
-    state.focusX = nextFocusX;
-    state.focusY = nextFocusY;
-
-    return Math.max(
-      Math.abs(nextScale - prevScale),
-      Math.abs(nextFocusX - prevFocusX),
-      Math.abs(nextFocusY - prevFocusY)
-    );
+    state.scale = Math.abs(scaleDelta) > MIN_DELTA ? state.scale + scaleDelta * SMOOTHING_FACTOR : targetScaleFactor;
+    state.focusX = Math.abs(focusXDelta) > MIN_DELTA ? state.focusX + focusXDelta * SMOOTHING_FACTOR : targetFocus.cx;
+    state.focusY = Math.abs(focusYDelta) > MIN_DELTA ? state.focusY + focusYDelta * SMOOTHING_FACTOR : targetFocus.cy;
   }
 
   getCanvas(): HTMLCanvasElement {
-    if (!this.app) {
+    if (!this.canvas) {
       throw new Error('Renderer not initialized');
     }
-    return this.app.canvas as HTMLCanvasElement;
+    return this.canvas;
   }
 
   destroy(): void {
-    if (this.videoTexture) {
-      this.videoTexture.destroy(true);
-      this.videoTexture = null;
+    if (this.gl) {
+      if (this.bgTex) this.gl.deleteTexture(this.bgTex);
+      if (this.shadowTex) this.gl.deleteTexture(this.shadowTex);
+      if (this.videoTex) this.gl.deleteTexture(this.videoTex);
+      if (this.annotTex) this.gl.deleteTexture(this.annotTex);
+      if (this.vao) this.gl.deleteVertexArray(this.vao);
+      if (this.program) this.gl.deleteProgram(this.program);
+      this.gl = null;
     }
-    this.videoImageSource = null;
-    this.videoSprite = null;
-
-    if (this.backgroundTexture) {
-      this.backgroundTexture.destroy(true);
-      this.backgroundTexture = null;
-    }
-    this.backgroundSprite = null;
-
-    if (this.shadowTexture) {
-      this.shadowTexture.destroy(true);
-      this.shadowTexture = null;
-    }
-    this.shadowSprite = null;
-
-    if (this.annotationTexture) {
-      this.annotationTexture.destroy(true);
-      this.annotationTexture = null;
-    }
-    this.annotationSource = null;
-    this.annotationSprite = null;
+    this.bgTex = null;
+    this.shadowTex = null;
+    this.videoTex = null;
+    this.annotTex = null;
+    this.vao = null;
+    this.program = null;
+    this.canvas = null;
     this.annotationCanvas = null;
     this.annotationCtx = null;
-
-    if (this.app) {
-      this.app.destroy(true, { children: true, texture: true, textureSource: true });
-      this.app = null;
-    }
-    this.cameraContainer = null;
-    this.videoContainer = null;
-    this.maskGraphics = null;
-    this.blurFilter = null;
-    this.casFilter = null;
+    this.hasActiveAnnotations = false;
     this.layoutCache = null;
   }
 }

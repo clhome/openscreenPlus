@@ -94,6 +94,7 @@ export class MP4Demuxer {
   private audioConfigSent = false;
   private extractedVideoSamples = 0;
   private getDecodeQueueSize?: () => number;
+  private waitForDecodeSlot?: () => Promise<void>;
 
   constructor(
     uri: string,
@@ -104,6 +105,7 @@ export class MP4Demuxer {
       onAudioChunk,
       onDone,
       getDecodeQueueSize,
+      waitForDecodeSlot,
     }: {
       onConfig: (config: VideoDecoderConfig) => void;
       onChunk: (chunk: EncodedVideoChunk) => void;
@@ -111,6 +113,7 @@ export class MP4Demuxer {
       onAudioChunk?: (chunk: EncodedAudioChunk) => void;
       onDone: () => void;
       getDecodeQueueSize?: () => number;
+      waitForDecodeSlot?: () => Promise<void>;
     }
   ) {
     this.onConfig = onConfig;
@@ -119,6 +122,7 @@ export class MP4Demuxer {
     this.onAudioChunk = onAudioChunk;
     this.onDone = onDone;
     this.getDecodeQueueSize = getDecodeQueueSize;
+    this.waitForDecodeSlot = waitForDecodeSlot;
 
     const MP4B = getMP4Box();
     this.file = MP4B.createFile();
@@ -203,8 +207,10 @@ export class MP4Demuxer {
         return;
       }
       let offset = 0;
-
       let streamDone = false;
+      const bufferedChunks: Uint8Array[] = [];
+      let keepRawChunks = true;
+
       while (!streamDone) {
         const { done, value } = await reader.read();
         if (done) {
@@ -213,37 +219,55 @@ export class MP4Demuxer {
           break;
         }
 
-        const rawBuf =
-          value.byteOffset === 0 && value.byteLength === value.buffer.byteLength
-            ? value.buffer
-            : value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
-        const buf = rawBuf as ArrayBuffer & { fileStart?: number };
+        const chunkCopy = new Uint8Array(value.byteLength);
+        chunkCopy.set(value);
+        const buf = chunkCopy.buffer as ArrayBuffer & { fileStart?: number };
         buf.fileStart = offset;
         offset += buf.byteLength;
 
+        if (keepRawChunks) {
+          bufferedChunks.push(chunkCopy);
+        }
+
         this.file.appendBuffer(buf);
 
-        while (this.getDecodeQueueSize && this.getDecodeQueueSize() > 30) {
-          await new Promise((r) => setTimeout(r, 8));
+        // 若已开始正常流式出帧（faststart MP4），立即释放原始分块缓存保持零内存峰值
+        if (keepRawChunks && this.extractedVideoSamples > 0) {
+          keepRawChunks = false;
+          bufferedChunks.length = 0;
+        }
+
+        while (this.getDecodeQueueSize && this.getDecodeQueueSize() > 36) {
+          if (this.waitForDecodeSlot) {
+            await this.waitForDecodeSlot();
+          } else {
+            await new Promise((r) => setTimeout(r, 4));
+          }
         }
       }
 
       // 兼容非 faststart MP4（moov 位于文件末尾，如 Windows MediaTranscoder 录制的 MP4）：
-      // MP4Box.js 流式分块读取时会跳过尚未索引的 mdat 导致提取 0 帧，需以完整缓冲一次性提取
-      if (this.extractedVideoSamples === 0) {
-        await this.extractNonFastStartMp4(uri);
+      // 直接复用单遍读取的内存分块拼装解析，避免二次 fetch 磁盘 I/O
+      if (this.extractedVideoSamples === 0 && bufferedChunks.length > 0) {
+        const merged = new Uint8Array(offset);
+        let pos = 0;
+        for (const c of bufferedChunks) {
+          merged.set(c, pos);
+          pos += c.byteLength;
+        }
+        bufferedChunks.length = 0;
+        await this.extractNonFastStartBuffer(merged.buffer);
       }
 
-      setTimeout(() => this.onDone(), 50);
+      setTimeout(() => this.onDone(), 20);
     } catch (e) {
       console.error('[MP4Demuxer] Fetch failed:', e);
       this.onDone();
     }
   }
 
-  private async extractNonFastStartMp4(uri: string): Promise<void> {
-    const res = await fetch(uri);
-    const fullBuf = (await res.arrayBuffer()) as ArrayBuffer & { fileStart?: number };
+  private async extractNonFastStartBuffer(rawBuffer: ArrayBuffer): Promise<void> {
+    const fullBuf = rawBuffer as ArrayBuffer & { fileStart?: number };
     fullBuf.fileStart = 0;
 
     const MP4B = getMP4Box();
@@ -319,11 +343,15 @@ export class MP4Demuxer {
         this.onAudioChunk(aChunk);
       }
     }
-    for (const vChunk of queuedVideo) {
-      while (this.getDecodeQueueSize && this.getDecodeQueueSize() > 30) {
-        await new Promise((r) => setTimeout(r, 8));
+    for (let i = 0; i < queuedVideo.length; i++) {
+      while (this.getDecodeQueueSize && this.getDecodeQueueSize() > 36) {
+        if (this.waitForDecodeSlot) {
+          await this.waitForDecodeSlot();
+        } else {
+          await new Promise((r) => setTimeout(r, 4));
+        }
       }
-      this.onChunk(vChunk);
+      this.onChunk(queuedVideo[i]);
     }
   }
 
