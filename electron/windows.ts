@@ -35,13 +35,13 @@ export function createHudOverlayWindow(): BrowserWindowType {
   const primaryDisplay = screen.getPrimaryDisplay();
   const { workArea } = primaryDisplay;
 
-  // 窗口高度需要足够容纳工具栏和向上弹出的面板
+  // 窗口高度需要足够容纳底部工具栏及上方弹出的音频设置面板
   const windowWidth = 500;
-  const windowHeight = 150; // 350px 高度，工具栏在中下部，上方留出空间给弹出面板
+  const windowHeight = 350;
 
   const x = Math.floor(workArea.x + (workArea.width - windowWidth) / 2);
-  // 窗口底部距离屏幕底部 60px，这样工具栏看起来在屏幕底部附近
-  const y = Math.floor(workArea.y + workArea.height - windowHeight - 60);
+  // 窗口底部紧贴任务栏上方（留出 16px 间距），工具条贴底渲染，上方空间留给弹出面板
+  const y = Math.floor(workArea.y + workArea.height - windowHeight - 16);
 
   const win = new BrowserWindow({
     width: windowWidth,

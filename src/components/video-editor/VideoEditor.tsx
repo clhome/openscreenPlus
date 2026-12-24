@@ -11,7 +11,7 @@ import PlaybackControls from "./PlaybackControls";
 import TimelineEditor from "./timeline/TimelineEditor";
 import { SettingsPanel } from "./SettingsPanel";
 import { ExportDialog } from "./ExportDialog";
-import { DEFAULT_EDITOR_APP_SETTINGS, type EditorAppSettings } from "./KeyboardShortcutsHelp";
+import { DEFAULT_EDITOR_APP_SETTINGS, ShortcutsPanel, type EditorAppSettings } from "./KeyboardShortcutsHelp";
 import { FaGithub } from "react-icons/fa";
 
 import type { Span } from "dnd-timeline";
@@ -57,6 +57,7 @@ export default function VideoEditor() {
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [wallpaper, setWallpaper] = useState<string>(WALLPAPER_PATHS[0]);
+  const [showBackground, setShowBackground] = useState(true);
   const [shadowIntensity, setShadowIntensity] = useState(0.58);
   const [showBlur, setShowBlur] = useState(true);
   const [motionBlurEnabled, setMotionBlurEnabled] = useState(false);
@@ -724,6 +725,12 @@ export default function VideoEditor() {
 
 
 
+      const effectiveWallpaper = showBackground ? wallpaper : '#000000';
+      const effectiveShadowIntensity = showBackground ? shadowIntensity : 0;
+      const effectiveShowBlur = showBackground ? showBlur : false;
+      const effectiveBorderRadius = showBackground ? borderRadius : 0;
+      const effectivePadding = showBackground ? padding : 0;
+
       const exporter = new VideoExporter({
         videoUrl: videoPath,
         width: exportWidth,
@@ -731,15 +738,15 @@ export default function VideoEditor() {
         frameRate,
         bitrate,
         codec: 'avc1.640033',
-        wallpaper,
+        wallpaper: effectiveWallpaper,
         zoomRegions,
         trimRegions,
-        showShadow: shadowIntensity > 0,
-        shadowIntensity,
-        showBlur,
+        showShadow: effectiveShadowIntensity > 0,
+        shadowIntensity: effectiveShadowIntensity,
+        showBlur: effectiveShowBlur,
         motionBlurEnabled,
-        borderRadius,
-        padding,
+        borderRadius: effectiveBorderRadius,
+        padding: effectivePadding,
         cropRegion,
         annotationRegions,
         previewWidth,
@@ -796,7 +803,7 @@ export default function VideoEditor() {
       setIsExporting(false);
       exporterRef.current = null;
     }
-  }, [videoPath, wallpaper, zoomRegions, trimRegions, shadowIntensity, showBlur, motionBlurEnabled, borderRadius, padding, cropRegion, annotationRegions, isPlaying, aspectRatio, exportQuality, exportStrategy, appSettings.zoomFadeInMs, appSettings.zoomFadeOutMs, t]);
+  }, [videoPath, wallpaper, showBackground, zoomRegions, trimRegions, shadowIntensity, showBlur, motionBlurEnabled, borderRadius, padding, cropRegion, annotationRegions, isPlaying, aspectRatio, exportQuality, exportStrategy, appSettings.zoomFadeInMs, appSettings.zoomFadeOutMs, t]);
 
   const handleCancelExport = useCallback(() => {
     if (exporterRef.current) {
@@ -846,9 +853,11 @@ export default function VideoEditor() {
         {/* Left Column - Video & Timeline */}
         <div className="flex-[7] flex flex-col gap-3 min-w-0 h-full overflow-hidden">
           <PanelGroup direction="vertical" className="gap-3">
-            {/* Top section: video preview and controls */}
+            {/* Top section: shortcuts sidebar + video preview and controls */}
             <Panel defaultSize={70} minSize={40}>
-              <div className="w-full h-full flex flex-col items-center justify-center bg-black/40 rounded-2xl border border-white/5 shadow-2xl overflow-hidden">
+              <div className="w-full h-full flex gap-3 min-h-0">
+                <ShortcutsPanel />
+                <div className="flex-1 min-w-0 h-full flex flex-col items-center justify-center bg-black/40 rounded-2xl border border-white/5 shadow-2xl overflow-hidden">
                 {/* Video preview */}
                 <div className="w-full flex justify-center items-center" style={{ flex: '1 1 auto', margin: '6px 0 0' }}>
                   <div className="relative" style={{ width: 'auto', height: '100%', aspectRatio: getAspectRatioValue(aspectRatio), maxWidth: '100%', margin: '0 auto', boxSizing: 'border-box' }}>
@@ -861,18 +870,18 @@ export default function VideoEditor() {
                       currentTime={currentTime}
                       onPlayStateChange={setIsPlaying}
                       onError={setError}
-                      wallpaper={wallpaper}
+                      wallpaper={showBackground ? wallpaper : '#000000'}
                       zoomRegions={zoomRegions}
                       selectedZoomId={selectedZoomId}
                       onSelectZoom={handleSelectZoom}
                       onZoomFocusChange={handleZoomFocusChange}
                       isPlaying={isPlaying}
-                      showShadow={shadowIntensity > 0}
-                      shadowIntensity={shadowIntensity}
-                      showBlur={showBlur}
+                      showShadow={showBackground && shadowIntensity > 0}
+                      shadowIntensity={showBackground ? shadowIntensity : 0}
+                      showBlur={showBackground && showBlur}
                       motionBlurEnabled={motionBlurEnabled}
-                      borderRadius={borderRadius}
-                      padding={padding}
+                      borderRadius={showBackground ? borderRadius : 0}
+                      padding={showBackground ? padding : 0}
                       cropRegion={cropRegion}
                       trimRegions={trimRegions}
                       annotationRegions={annotationRegions}
@@ -898,6 +907,7 @@ export default function VideoEditor() {
                       onSeek={handleSeek}
                     />
                   </div>
+                </div>
                 </div>
               </div>
             </Panel>
@@ -955,6 +965,8 @@ export default function VideoEditor() {
             onShadowChange={setShadowIntensity}
             showBlur={showBlur}
             onBlurChange={setShowBlur}
+            showBackground={showBackground}
+            onShowBackgroundChange={setShowBackground}
             motionBlurEnabled={motionBlurEnabled}
             onMotionBlurChange={setMotionBlurEnabled}
             borderRadius={borderRadius}

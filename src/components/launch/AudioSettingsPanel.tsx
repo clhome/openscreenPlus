@@ -26,9 +26,9 @@ export function AudioSettingsPanel({
     if (isOpen && anchorRef?.current) {
       const rect = anchorRef.current.getBoundingClientRect();
       const spaceAbove = rect.top;
-      // 如果上方空间不足（小于200px），则显示在下方
-      const isAbove = spaceAbove > 200;
-      
+      // 优先朝上弹出（工具条位于窗口底部，上方空间充裕）
+      const isAbove = spaceAbove >= 120;
+
       setPosition({
         top: isAbove ? rect.top - 10 : rect.bottom + 10,
         left: rect.left + rect.width / 2,

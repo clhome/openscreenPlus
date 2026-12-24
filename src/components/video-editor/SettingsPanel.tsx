@@ -59,6 +59,8 @@ interface SettingsPanelProps {
   onShadowChange?: (intensity: number) => void;
   showBlur?: boolean;
   onBlurChange?: (showBlur: boolean) => void;
+  showBackground?: boolean;
+  onShowBackgroundChange?: (showBackground: boolean) => void;
   motionBlurEnabled?: boolean;
   onMotionBlurChange?: (enabled: boolean) => void;
   borderRadius?: number;
@@ -108,6 +110,8 @@ export function SettingsPanel({
   onShadowChange,
   showBlur,
   onBlurChange,
+  showBackground = true,
+  onShowBackgroundChange,
   motionBlurEnabled = true,
   onMotionBlurChange,
   borderRadius = 0,
@@ -461,8 +465,20 @@ export function SettingsPanel({
         </>
       )}
 
-      <Tabs defaultValue="image" className="flex-1 flex flex-col min-h-0">
-        <TabsList className="mb-4 bg-white/5 border border-white/5 p-1 w-full grid grid-cols-3 h-auto rounded-xl">
+      {/* 背景设置分区：顶部增加间距与分割线 */}
+      <div className="mt-4 pt-4 border-t border-white/10 flex-1 flex flex-col min-h-0">
+        <div className="mb-2.5 flex items-center justify-between px-3 py-2.5 rounded-xl bg-white/5 border border-white/5">
+          <span className="text-xs font-medium text-slate-200">显示背景</span>
+          <Switch
+            checked={showBackground}
+            onCheckedChange={(checked) => onShowBackgroundChange?.(checked)}
+            className="data-[state=checked]:bg-[#34B27B]"
+          />
+        </div>
+
+        {showBackground ? (
+        <Tabs defaultValue="image" className="flex-1 flex flex-col min-h-0">
+          <TabsList className="mb-2 bg-white/5 border border-white/5 p-1 w-full grid grid-cols-3 h-auto rounded-xl">
           <TabsTrigger value="image" className="data-[state=active]:bg-[#34B27B] data-[state=active]:text-white text-slate-400 py-2 rounded-lg transition-all">{t('editor.image')}</TabsTrigger>
           <TabsTrigger value="color" className="data-[state=active]:bg-[#34B27B] data-[state=active]:text-white text-slate-400 py-2 rounded-lg transition-all">{t('editor.color')}</TabsTrigger>
           <TabsTrigger value="gradient" className="data-[state=active]:bg-[#34B27B] data-[state=active]:text-white text-slate-400 py-2 rounded-lg transition-all">{t('editor.gradient')}</TabsTrigger>
@@ -585,6 +601,12 @@ export function SettingsPanel({
           </TabsContent>
         </div>
       </Tabs>
+      ) : (
+        <div className="flex-1 min-h-0 flex items-center justify-center text-xs text-slate-500">
+          已关闭背景，视频将以全画面导出
+        </div>
+      )}
+      </div>
 
       <div className="mt-4 pt-4 border-t border-white/5">
         <Button

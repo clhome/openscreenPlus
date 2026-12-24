@@ -1,6 +1,7 @@
-import { HelpCircle, Settings, X, FolderOpen, RotateCcw } from "lucide-react";
+import { Settings, X, FolderOpen, RotateCcw, Check, Keyboard } from "lucide-react";
 import { useState, useEffect, useCallback } from "react";
 import { useTranslation } from 'react-i18next';
+import { toast } from "sonner";
 import { formatShortcut } from "@/utils/platformUtils";
 import { Button } from "@/components/ui/button";
 
@@ -63,26 +64,13 @@ function acceleratorToDisplay(accelerator: string): string {
     .replace(/\+/g, ' + ');
 }
 
-export function KeyboardShortcutsHelp({ onAppSettingsChange }: KeyboardShortcutsHelpProps = {}) {
+export function ShortcutsPanel() {
   const { t } = useTranslation();
   const [shortcuts, setShortcuts] = useState({
     delete: 'Delete',
     pan: 'Shift + Ctrl + Scroll',
     zoom: 'Ctrl + Scroll'
   });
-
-  const [showSettings, setShowSettings] = useState(false);
-  const [globalShortcuts, setGlobalShortcuts] = useState<ShortcutSettings>({
-    stopRecording: 'CommandOrControl+Shift+S',
-    pauseRecording: 'CommandOrControl+Shift+P'
-  });
-  const [appSettings, setAppSettings] = useState<EditorAppSettings>(DEFAULT_EDITOR_APP_SETTINGS);
-  const [zoomDurInput, setZoomDurInput] = useState('5');
-  const [fadeInInput, setFadeInInput] = useState('0.6');
-  const [fadeOutInput, setFadeOutInput] = useState('0.6');
-
-  const [editingKey, setEditingKey] = useState<keyof ShortcutSettings | null>(null);
-  const [tempKey, setTempKey] = useState('');
 
   useEffect(() => {
     Promise.all([
@@ -98,8 +86,63 @@ export function KeyboardShortcutsHelp({ onAppSettingsChange }: KeyboardShortcuts
     });
   }, []);
 
-  // 加载全局快捷键与应用配置
+  const items = [
+    { label: t('shortcuts.addZoom'), key: 'Z' },
+    { label: t('shortcuts.addAnnotation'), key: 'C' },
+    { label: t('shortcuts.addKeyframe'), key: 'F' },
+    { label: t('shortcuts.addTrim'), key: 'X' },
+    { label: t('shortcuts.deleteSelected'), key: shortcuts.delete },
+    { label: t('shortcuts.panTimeline'), key: shortcuts.pan },
+    { label: t('shortcuts.zoomTimeline'), key: shortcuts.zoom },
+    { label: t('shortcuts.pausePlay'), key: 'Space' },
+  ];
+
+  return (
+    <div className="w-[188px] flex-shrink-0 h-full bg-[#09090b]/85 border border-white/5 rounded-2xl p-3.5 flex flex-col justify-between overflow-y-auto select-none">
+      <div>
+        <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-200 mb-3 pb-2 border-b border-white/5">
+          <Keyboard className="w-3.5 h-3.5 text-[#34B27B]" />
+          <span>{t('shortcuts.title')}</span>
+        </div>
+        <div className="space-y-2.5 text-[11px]">
+          {items.map((item) => (
+            <div key={item.label} className="flex flex-col gap-1">
+              <span className="text-slate-400 leading-none">{item.label}</span>
+              <div>
+                <kbd className="inline-block px-1.5 py-0.5 bg-white/5 border border-white/10 rounded text-[#34B27B] font-mono text-[10px]">
+                  {item.key}
+                </kbd>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function KeyboardShortcutsHelp({ onAppSettingsChange }: KeyboardShortcutsHelpProps = {}) {
+  const { t } = useTranslation();
+
+  const [showSettings, setShowSettings] = useState(false);
+  const [globalShortcuts, setGlobalShortcuts] = useState<ShortcutSettings>({
+    stopRecording: 'CommandOrControl+Shift+S',
+    pauseRecording: 'CommandOrControl+Shift+P'
+  });
+  const [appSettings, setAppSettings] = useState<EditorAppSettings>(DEFAULT_EDITOR_APP_SETTINGS);
+  const [zoomDurInput, setZoomDurInput] = useState('5');
+  const [fadeInInput, setFadeInInput] = useState('0.6');
+  const [fadeOutInput, setFadeOutInput] = useState('0.6');
+
+  const [editingKey, setEditingKey] = useState<keyof ShortcutSettings | null>(null);
+  const [tempKey, setTempKey] = useState('');
+  const [isSaving, setIsSaving] = useState(false);
+
+  // 每次打开设置弹窗时重新拉取已保存的配置作为草稿
   useEffect(() => {
+    if (!showSettings) return;
+    setEditingKey(null);
+    setTempKey('');
     if (window.electronAPI?.getShortcutSettings) {
       window.electronAPI.getShortcutSettings().then((settings) => {
         if (settings) setGlobalShortcuts(settings);
@@ -117,44 +160,61 @@ export function KeyboardShortcutsHelp({ onAppSettingsChange }: KeyboardShortcuts
     }
   }, [showSettings]);
 
-  const persistAppSettings = useCallback(
-    async (partial: Partial<EditorAppSettings>) => {
-      const next = { ...appSettings, ...partial };
-      setAppSettings(next);
-      onAppSettingsChange?.(next);
-      if (window.electronAPI?.setAppSettings) {
-        const res = await window.electronAPI.setAppSettings(partial);
-        if (res?.success && res.settings) {
-          setAppSettings(res.settings);
-          onAppSettingsChange?.(res.settings);
-        }
-      }
-    },
-    [appSettings, onAppSettingsChange]
-  );
-
-  const commitZoomNumber = (field: 'zoomDefaultDurationMs' | 'zoomFadeInMs' | 'zoomFadeOutMs', rawText: string) => {
+  const parseClampedMs = (rawText: string, minSec: number, maxSec: number, fallbackSec: number) => {
     const parsed = Number.parseFloat(rawText);
-    const minSec = field === 'zoomDefaultDurationMs' ? 0.5 : 0;
-    const maxSec = field === 'zoomDefaultDurationMs' ? 30 : 5;
-    const fallbackSec = field === 'zoomDefaultDurationMs' ? 5 : 0.6;
     const clampedSec = Number.isFinite(parsed) ? Math.min(maxSec, Math.max(minSec, parsed)) : fallbackSec;
-    const ms = Math.round(clampedSec * 1000);
-    const formatted = String(Number((ms / 1000).toFixed(2)));
-    if (field === 'zoomDefaultDurationMs') setZoomDurInput(formatted);
-    else if (field === 'zoomFadeInMs') setFadeInInput(formatted);
-    else setFadeOutInput(formatted);
-    void persistAppSettings({ [field]: ms });
+    return Math.round(clampedSec * 1000);
   };
 
   const handlePickDirectory = async (field: 'defaultExportDir' | 'tempDir', title: string) => {
     const res = await window.electronAPI?.selectDirectory?.(title);
     if (res?.success && res.path) {
-      await persistAppSettings({ [field]: res.path });
+      setAppSettings((prev) => ({ ...prev, [field]: res.path! }));
     }
   };
 
-  // 处理按键
+  const handleSaveAll = async () => {
+    setIsSaving(true);
+    try {
+      const nextAppSettings: EditorAppSettings = {
+        ...appSettings,
+        zoomDefaultDurationMs: parseClampedMs(zoomDurInput, 0.5, 30, 5),
+        zoomFadeInMs: parseClampedMs(fadeInInput, 0, 5, 0.6),
+        zoomFadeOutMs: parseClampedMs(fadeOutInput, 0, 5, 0.6),
+      };
+
+      if (window.electronAPI?.setAppSettings) {
+        const res = await window.electronAPI.setAppSettings({
+          zoomDefaultDurationMs: nextAppSettings.zoomDefaultDurationMs,
+          zoomFadeInMs: nextAppSettings.zoomFadeInMs,
+          zoomFadeOutMs: nextAppSettings.zoomFadeOutMs,
+          defaultExportDir: nextAppSettings.defaultExportDir,
+          tempDir: nextAppSettings.tempDir,
+        });
+        if (res?.success && res.settings) {
+          setAppSettings(res.settings);
+          onAppSettingsChange?.(res.settings);
+        } else {
+          onAppSettingsChange?.(nextAppSettings);
+        }
+      } else {
+        onAppSettingsChange?.(nextAppSettings);
+      }
+
+      if (window.electronAPI?.setShortcutSettings) {
+        await window.electronAPI.setShortcutSettings(globalShortcuts);
+      }
+
+      toast.success('设置已保存');
+      setShowSettings(false);
+    } catch (err) {
+      toast.error(`保存设置失败: ${String(err)}`);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  // 处理按键（仅更新本地草稿，点击“确认”后统一保存）
   const handleKeyDown = useCallback((e: KeyboardEvent) => {
     if (!editingKey) return;
     e.preventDefault();
@@ -165,14 +225,10 @@ export function KeyboardShortcutsHelp({ onAppSettingsChange }: KeyboardShortcuts
 
   const handleKeyUp = useCallback(() => {
     if (!editingKey || !tempKey) return;
-    const newSettings = { ...globalShortcuts, [editingKey]: tempKey };
-    setGlobalShortcuts(newSettings);
-    if (window.electronAPI?.setShortcutSettings) {
-      window.electronAPI.setShortcutSettings(newSettings);
-    }
+    setGlobalShortcuts((prev) => ({ ...prev, [editingKey]: tempKey }));
     setEditingKey(null);
     setTempKey('');
-  }, [editingKey, tempKey, globalShortcuts]);
+  }, [editingKey, tempKey]);
 
   useEffect(() => {
     if (editingKey) {
@@ -186,64 +242,18 @@ export function KeyboardShortcutsHelp({ onAppSettingsChange }: KeyboardShortcuts
   }, [editingKey, handleKeyDown, handleKeyUp]);
 
   const clearShortcut = (key: keyof ShortcutSettings) => {
-    const newSettings = { ...globalShortcuts, [key]: '' };
-    setGlobalShortcuts(newSettings);
-    if (window.electronAPI?.setShortcutSettings) {
-      window.electronAPI.setShortcutSettings(newSettings);
-    }
+    setGlobalShortcuts((prev) => ({ ...prev, [key]: '' }));
   };
 
   return (
-    <div className="relative group">
-      <div className="flex items-center gap-1">
-        <HelpCircle className="w-4 h-4 text-slate-500 hover:text-[#34B27B] transition-colors cursor-help" />
-        <button
-          onClick={() => setShowSettings(!showSettings)}
-          className="p-0.5 text-slate-500 hover:text-[#34B27B] transition-colors"
-          title="应用设置"
-        >
-          <Settings className="w-3.5 h-3.5" />
-        </button>
-      </div>
-
-      {/* 快捷键帮助悬浮框 */}
-      <div className="absolute right-0 top-full mt-2 w-64 bg-[#09090b] border border-white/10 rounded-lg p-3 opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all duration-200 shadow-xl z-50">
-        <div className="text-xs font-semibold text-slate-200 mb-2">{t('shortcuts.title')}</div>
-        <div className="space-y-1.5 text-[10px]">
-          <div className="flex items-center justify-between">
-            <span className="text-slate-400">{t('shortcuts.addZoom')}</span>
-            <kbd className="px-1 py-0.5 bg-white/5 border border-white/10 rounded text-[#34B27B] font-mono">Z</kbd>
-          </div>
-          <div className="flex items-center justify-between">
-            <span className="text-slate-400">{t('shortcuts.addAnnotation')}</span>
-            <kbd className="px-1 py-0.5 bg-white/5 border border-white/10 rounded text-[#34B27B] font-mono">C</kbd>
-          </div>
-          <div className="flex items-center justify-between">
-            <span className="text-slate-400">{t('shortcuts.addKeyframe')}</span>
-            <kbd className="px-1 py-0.5 bg-white/5 border border-white/10 rounded text-[#34B27B] font-mono">F</kbd>
-          </div>
-          <div className="flex items-center justify-between">
-            <span className="text-slate-400">{t('shortcuts.addTrim')}</span>
-            <kbd className="px-1 py-0.5 bg-white/5 border border-white/10 rounded text-[#34B27B] font-mono">X</kbd>
-          </div>
-          <div className="flex items-center justify-between">
-            <span className="text-slate-400">{t('shortcuts.deleteSelected')}</span>
-            <kbd className="px-1 py-0.5 bg-white/5 border border-white/10 rounded text-[#34B27B] font-mono">{shortcuts.delete}</kbd>
-          </div>
-          <div className="flex items-center justify-between">
-            <span className="text-slate-400">{t('shortcuts.panTimeline')}</span>
-            <kbd className="px-1 py-0.5 bg-white/5 border border-white/10 rounded text-[#34B27B] font-mono">{shortcuts.pan}</kbd>
-          </div>
-          <div className="flex items-center justify-between">
-            <span className="text-slate-400">{t('shortcuts.zoomTimeline')}</span>
-            <kbd className="px-1 py-0.5 bg-white/5 border border-white/10 rounded text-[#34B27B] font-mono">{shortcuts.zoom}</kbd>
-          </div>
-          <div className="flex items-center justify-between">
-            <span className="text-slate-400">{t('shortcuts.pausePlay')}</span>
-            <kbd className="px-1 py-0.5 bg-white/5 border border-white/10 rounded text-[#34B27B] font-mono">Space</kbd>
-          </div>
-        </div>
-      </div>
+    <div className="relative">
+      <button
+        onClick={() => setShowSettings(!showSettings)}
+        className="p-1 text-slate-400 hover:text-[#34B27B] transition-colors rounded-md hover:bg-white/5"
+        title="应用设置"
+      >
+        <Settings className="w-4 h-4" />
+      </button>
 
       {/* 应用设置弹窗（放大参数 / 导出与临时路径 / 全局快捷键） */}
       {showSettings && (
@@ -266,23 +276,10 @@ export function KeyboardShortcutsHelp({ onAppSettingsChange }: KeyboardShortcuts
             </div>
 
             <div className="space-y-5">
-              {/* 1. 放大框体参数 */}
+              {/* 1. 放大框体参数（顺序：淡入时间 → 默认时长 → 淡出时间） */}
               <div className="space-y-2.5">
                 <div className="text-xs font-semibold text-slate-300">放大框体参数</div>
                 <div className="grid grid-cols-3 gap-2.5">
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-slate-400 block">默认时长 (秒)</label>
-                    <input
-                      type="number"
-                      step="0.5"
-                      min="0.5"
-                      max="30"
-                      value={zoomDurInput}
-                      onChange={(e) => setZoomDurInput(e.target.value)}
-                      onBlur={() => commitZoomNumber('zoomDefaultDurationMs', zoomDurInput)}
-                      className="w-full px-2.5 py-1.5 rounded-lg bg-white/5 border border-white/10 text-xs font-mono text-slate-100 focus:outline-none focus:border-[#34B27B]"
-                    />
-                  </div>
                   <div className="space-y-1">
                     <label className="text-[11px] text-slate-400 block">淡入时间 (秒)</label>
                     <input
@@ -292,7 +289,18 @@ export function KeyboardShortcutsHelp({ onAppSettingsChange }: KeyboardShortcuts
                       max="5"
                       value={fadeInInput}
                       onChange={(e) => setFadeInInput(e.target.value)}
-                      onBlur={() => commitZoomNumber('zoomFadeInMs', fadeInInput)}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-white/5 border border-white/10 text-xs font-mono text-slate-100 focus:outline-none focus:border-[#34B27B]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-slate-400 block">默认时长 (秒)</label>
+                    <input
+                      type="number"
+                      step="0.5"
+                      min="0.5"
+                      max="30"
+                      value={zoomDurInput}
+                      onChange={(e) => setZoomDurInput(e.target.value)}
                       className="w-full px-2.5 py-1.5 rounded-lg bg-white/5 border border-white/10 text-xs font-mono text-slate-100 focus:outline-none focus:border-[#34B27B]"
                     />
                   </div>
@@ -305,7 +313,6 @@ export function KeyboardShortcutsHelp({ onAppSettingsChange }: KeyboardShortcuts
                       max="5"
                       value={fadeOutInput}
                       onChange={(e) => setFadeOutInput(e.target.value)}
-                      onBlur={() => commitZoomNumber('zoomFadeOutMs', fadeOutInput)}
                       className="w-full px-2.5 py-1.5 rounded-lg bg-white/5 border border-white/10 text-xs font-mono text-slate-100 focus:outline-none focus:border-[#34B27B]"
                     />
                   </div>
@@ -345,7 +352,7 @@ export function KeyboardShortcutsHelp({ onAppSettingsChange }: KeyboardShortcuts
                         variant="ghost"
                         size="icon"
                         title="清空默认导出路径"
-                        onClick={() => void persistAppSettings({ defaultExportDir: '' })}
+                        onClick={() => setAppSettings((prev) => ({ ...prev, defaultExportDir: '' }))}
                         className="h-7 w-7 bg-white/5 hover:bg-red-500/20 text-slate-400 hover:text-red-400 border border-white/10 shrink-0"
                       >
                         <X className="w-3.5 h-3.5" />
@@ -382,7 +389,7 @@ export function KeyboardShortcutsHelp({ onAppSettingsChange }: KeyboardShortcuts
                         variant="ghost"
                         size="icon"
                         title="恢复默认临时目录"
-                        onClick={() => void persistAppSettings({ tempDir: '' })}
+                        onClick={() => setAppSettings((prev) => ({ ...prev, tempDir: '' }))}
                         className="h-7 w-7 bg-white/5 hover:bg-white/10 text-slate-400 hover:text-slate-200 border border-white/10 shrink-0"
                       >
                         <RotateCcw className="w-3.5 h-3.5" />
@@ -453,6 +460,28 @@ export function KeyboardShortcutsHelp({ onAppSettingsChange }: KeyboardShortcuts
                 <p className="text-[10px] text-slate-500">
                   点击快捷键输入框后按下新的按键组合
                 </p>
+              </div>
+
+              {/* 底部确认/取消按钮 */}
+              <div className="pt-3 border-t border-white/10 flex items-center justify-end gap-2">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  onClick={() => setShowSettings(false)}
+                  disabled={isSaving}
+                  className="px-4 h-9 bg-white/5 hover:bg-white/10 text-slate-300 border border-white/10 rounded-lg text-xs"
+                >
+                  取消
+                </Button>
+                <Button
+                  type="button"
+                  onClick={() => void handleSaveAll()}
+                  disabled={isSaving}
+                  className="px-5 h-9 bg-[#34B27B] hover:bg-[#34B27B]/90 text-white font-semibold rounded-lg text-xs flex items-center gap-1.5 shadow-md shadow-[#34B27B]/20"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>{isSaving ? '保存中...' : '确认'}</span>
+                </Button>
               </div>
             </div>
           </div>
