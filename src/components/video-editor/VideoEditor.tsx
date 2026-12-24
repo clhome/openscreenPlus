@@ -11,6 +11,7 @@ import PlaybackControls from "./PlaybackControls";
 import TimelineEditor from "./timeline/TimelineEditor";
 import { SettingsPanel } from "./SettingsPanel";
 import { ExportDialog } from "./ExportDialog";
+import { DEFAULT_EDITOR_APP_SETTINGS, type EditorAppSettings } from "./KeyboardShortcutsHelp";
 import { FaGithub } from "react-icons/fa";
 
 import type { Span } from "dnd-timeline";
@@ -41,7 +42,8 @@ import {
 } from "@/lib/exporter";
 import { type AspectRatio, getAspectRatioValue } from "@/utils/aspectRatioUtils";
 import { getAssetPath } from "@/lib/assetPath";
-import { loadMouseData, type MouseData } from "@/lib/mouseTracker";
+import { loadMouseData, getMousePositionAtTime, type MouseData } from "@/lib/mouseTracker";
+import { clampFocusToStage } from "./videoPlayback/focusUtils";
 
 const WALLPAPER_COUNT = 18;
 const WALLPAPER_PATHS = Array.from({ length: WALLPAPER_COUNT }, (_, i) => `/wallpapers/wallpaper${i + 1}.jpg`);
@@ -75,6 +77,7 @@ export default function VideoEditor() {
   const [exportQuality, setExportQuality] = useState<ExportQuality>('source');
   const [exportStrategy, setExportStrategy] = useState<ExportStrategy>('hybrid');
   const [hardwareProfile, setHardwareProfile] = useState<HardwareProfile | null>(null);
+  const [appSettings, setAppSettings] = useState<EditorAppSettings>(DEFAULT_EDITOR_APP_SETTINGS);
   const [zoomMode, setZoomMode] = useState<ZoomMode>('fixed');
   const [mouseData, setMouseData] = useState<MouseData | null>(null);
 
@@ -143,18 +146,24 @@ export default function VideoEditor() {
     return () => { mounted = false };
   }, []);
 
-  // 启动时探测一次本机硬件画像，自动选中最优导出方案
+  // 启动时探测一次本机硬件画像与应用配置
   useEffect(() => {
     let mounted = true;
     (async () => {
       try {
-        const profile = await window.electronAPI?.getHardwareProfile?.();
+        const [profile, savedAppSettings] = await Promise.all([
+          window.electronAPI?.getHardwareProfile?.(),
+          window.electronAPI?.getAppSettings?.(),
+        ]);
         if (mounted && profile) {
           setHardwareProfile(profile);
           setExportStrategy(recommendExportStrategy(profile));
         }
+        if (mounted && savedAppSettings) {
+          setAppSettings(savedAppSettings);
+        }
       } catch {
-        // ignore hardware probe failure, fallback to hybrid
+        // ignore startup probe failure
       }
     })();
     return () => { mounted = false; };
@@ -248,18 +257,34 @@ export default function VideoEditor() {
 
   const handleZoomAdded = useCallback((span: Span) => {
     const id = `zoom-${nextZoomIdRef.current++}`;
+    let initialFocus: ZoomFocus = { cx: 0.5, cy: 0.5 };
+
+    // 优先以当前插入时间点的录制鼠标位置为中心；若鼠标靠近屏幕边缘，按边缘作为底线防越界
+    if (mouseData && mouseData.positions.length > 0) {
+      const video = videoPlaybackRef.current?.video;
+      const videoWidth = video?.videoWidth || 1920;
+      const videoHeight = video?.videoHeight || 1080;
+      const mousePos = getMousePositionAtTime(mouseData, span.start, videoWidth, videoHeight);
+      if (mousePos) {
+        initialFocus = clampFocusToStage(mousePos, DEFAULT_ZOOM_DEPTH, {
+          width: videoWidth,
+          height: videoHeight,
+        });
+      }
+    }
+
     const newRegion: ZoomRegion = {
       id,
       startMs: Math.round(span.start),
       endMs: Math.round(span.end),
       depth: DEFAULT_ZOOM_DEPTH,
-      focus: { cx: 0.5, cy: 0.5 },
+      focus: initialFocus,
     };
     setZoomRegions((prev) => [...prev, newRegion]);
     setSelectedZoomId(id);
     setSelectedTrimId(null);
     setSelectedAnnotationId(null);
-  }, []);
+  }, [mouseData]);
 
   const handleTrimAdded = useCallback((span: Span) => {
     const id = `trim-${nextTrimIdRef.current++}`;
@@ -720,6 +745,8 @@ export default function VideoEditor() {
         previewWidth,
         previewHeight,
         exportStrategy,
+        zoomFadeInMs: appSettings.zoomFadeInMs,
+        zoomFadeOutMs: appSettings.zoomFadeOutMs,
         onProgress: (progress: ExportProgress) => {
           setExportProgress(progress);
         },
@@ -769,7 +796,7 @@ export default function VideoEditor() {
       setIsExporting(false);
       exporterRef.current = null;
     }
-  }, [videoPath, wallpaper, zoomRegions, trimRegions, shadowIntensity, showBlur, motionBlurEnabled, borderRadius, padding, cropRegion, annotationRegions, isPlaying, aspectRatio, exportQuality, exportStrategy, t]);
+  }, [videoPath, wallpaper, zoomRegions, trimRegions, shadowIntensity, showBlur, motionBlurEnabled, borderRadius, padding, cropRegion, annotationRegions, isPlaying, aspectRatio, exportQuality, exportStrategy, appSettings.zoomFadeInMs, appSettings.zoomFadeOutMs, t]);
 
   const handleCancelExport = useCallback(() => {
     if (exporterRef.current) {
@@ -855,6 +882,8 @@ export default function VideoEditor() {
                       onAnnotationSizeChange={handleAnnotationSizeChange}
                       zoomMode={zoomMode}
                       mouseData={mouseData}
+                      zoomFadeInMs={appSettings.zoomFadeInMs}
+                      zoomFadeOutMs={appSettings.zoomFadeOutMs}
                     />
                   </div>
                 </div>
@@ -904,6 +933,7 @@ export default function VideoEditor() {
                   onSelectAnnotation={handleSelectAnnotation}
                   aspectRatio={aspectRatio}
                   onAspectRatioChange={setAspectRatio}
+                  defaultZoomDurationMs={appSettings.zoomDefaultDurationMs}
                 />
               </div>
             </Panel>
@@ -946,6 +976,7 @@ export default function VideoEditor() {
             onAnnotationDelete={handleAnnotationDelete}
             zoomMode={zoomMode}
             onZoomModeChange={setZoomMode}
+            onAppSettingsChange={setAppSettings}
           />
         </div>
       </div>

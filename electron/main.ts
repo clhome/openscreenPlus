@@ -23,7 +23,72 @@ import { initAutoUpdater } from './updater'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
+export interface AppSettings {
+  zoomDefaultDurationMs: number;
+  zoomFadeInMs: number;
+  zoomFadeOutMs: number;
+  defaultExportDir: string;
+  tempDir: string;
+}
+
+const DEFAULT_APP_SETTINGS: AppSettings = {
+  zoomDefaultDurationMs: 5000,
+  zoomFadeInMs: 600,
+  zoomFadeOutMs: 600,
+  defaultExportDir: '',
+  tempDir: '',
+};
+
+let currentAppSettings: AppSettings = { ...DEFAULT_APP_SETTINGS };
+
 export const RECORDINGS_DIR = path.join(app.getPath('userData'), 'recordings')
+
+export function getRecordingsDir(): string {
+  const custom = currentAppSettings.tempDir.trim();
+  return custom ? path.join(custom, 'recordings') : RECORDINGS_DIR;
+}
+
+export function getExportTempDir(): string {
+  const custom = currentAppSettings.tempDir.trim();
+  return custom ? path.join(custom, 'exports') : path.join(app.getPath('temp'), 'openscreenplus-exports');
+}
+
+export function getDefaultExportDir(): string {
+  return currentAppSettings.defaultExportDir.trim();
+}
+
+function sanitizeAppSettings(raw: Partial<AppSettings>): AppSettings {
+  const clampNum = (v: unknown, fallback: number, min: number, max: number) => {
+    const n = typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+    return Math.round(Math.min(max, Math.max(min, n)));
+  };
+  return {
+    zoomDefaultDurationMs: clampNum(raw.zoomDefaultDurationMs, DEFAULT_APP_SETTINGS.zoomDefaultDurationMs, 500, 30000),
+    zoomFadeInMs: clampNum(raw.zoomFadeInMs, DEFAULT_APP_SETTINGS.zoomFadeInMs, 0, 5000),
+    zoomFadeOutMs: clampNum(raw.zoomFadeOutMs, DEFAULT_APP_SETTINGS.zoomFadeOutMs, 0, 5000),
+    defaultExportDir: typeof raw.defaultExportDir === 'string' ? raw.defaultExportDir.trim() : '',
+    tempDir: typeof raw.tempDir === 'string' ? raw.tempDir.trim() : '',
+  };
+}
+
+async function loadAppSettings(): Promise<AppSettings> {
+  try {
+    const settingsPath = path.join(app.getPath('userData'), 'app-settings.json');
+    const data = await fs.readFile(settingsPath, 'utf-8');
+    return sanitizeAppSettings(JSON.parse(data) as Partial<AppSettings>);
+  } catch {
+    return { ...DEFAULT_APP_SETTINGS };
+  }
+}
+
+async function saveAppSettings(settings: AppSettings): Promise<void> {
+  try {
+    const settingsPath = path.join(app.getPath('userData'), 'app-settings.json');
+    await fs.writeFile(settingsPath, JSON.stringify(settings, null, 2));
+  } catch (error) {
+    console.error('Failed to save app settings:', error);
+  }
+}
 
 // 快捷键设置
 interface ShortcutSettings {
@@ -42,7 +107,7 @@ let isRecording = false;
 
 async function ensureRecordingsDir() {
   try {
-    await fs.mkdir(RECORDINGS_DIR, { recursive: true })
+    await fs.mkdir(getRecordingsDir(), { recursive: true })
   } catch (error) {
     console.error('Failed to create recordings directory:', error)
   }
@@ -370,7 +435,8 @@ app.whenReady().then(async () => {
   // 创建中文菜单栏
   createApplicationMenu()
 
-  // 加载快捷键设置
+  // 启动时加载应用配置与快捷键设置
+  currentAppSettings = await loadAppSettings();
   currentShortcuts = await loadShortcutSettings();
 
   // Listen for HUD overlay quit event (macOS only)
@@ -380,6 +446,44 @@ app.whenReady().then(async () => {
   });
 
   // 快捷键设置 IPC
+  ipcMain.handle('get-app-settings', () => {
+    return {
+      ...currentAppSettings,
+      resolvedTempDir: getRecordingsDir(),
+    };
+  });
+
+  ipcMain.handle('set-app-settings', async (_, partial: Partial<AppSettings>) => {
+    currentAppSettings = sanitizeAppSettings({ ...currentAppSettings, ...partial });
+    await saveAppSettings(currentAppSettings);
+    await ensureRecordingsDir();
+    await fs.mkdir(getExportTempDir(), { recursive: true }).catch(() => undefined);
+    return {
+      success: true,
+      settings: {
+        ...currentAppSettings,
+        resolvedTempDir: getRecordingsDir(),
+      },
+    };
+  });
+
+  ipcMain.handle('select-directory', async (_event, title?: string) => {
+    try {
+      const { dialog } = require('electron');
+      const parentWindow = BrowserWindow.getFocusedWindow();
+      const result = await dialog.showOpenDialog(parentWindow || undefined, {
+        title: title || '选择文件夹',
+        properties: ['openDirectory', 'createDirectory'],
+      });
+      if (result.canceled || !result.filePaths || result.filePaths.length === 0) {
+        return { success: false, cancelled: true };
+      }
+      return { success: true, path: result.filePaths[0] };
+    } catch (error) {
+      return { success: false, error: String(error) };
+    }
+  });
+
   ipcMain.handle('get-shortcut-settings', () => {
     return currentShortcuts;
   });
@@ -455,7 +559,6 @@ app.whenReady().then(async () => {
   });
 
   // ── 导出：流式分块写盘（避免 4K 导出内存峰值与二次 IPC 拷贝） ───────
-  const EXPORT_TEMP_DIR = path.join(app.getPath('temp'), 'openscreenplus-exports');
   const MAX_STREAM_CHUNK_BYTES = 32 * 1024 * 1024; // 单块上限 32 MiB，防止恶意超大分配
   const activeExportStreams = new Map<
     string,
@@ -465,11 +568,12 @@ app.whenReady().then(async () => {
   // 启动时异步清理超过 24 小时的残留临时导出文件，防止崩溃堆积磁盘
   void (async () => {
     try {
-      await fs.mkdir(EXPORT_TEMP_DIR, { recursive: true });
-      const entries = await fs.readdir(EXPORT_TEMP_DIR);
+      const exportTempDir = getExportTempDir();
+      await fs.mkdir(exportTempDir, { recursive: true });
+      const entries = await fs.readdir(exportTempDir);
       const now = Date.now();
       for (const name of entries) {
-        const full = path.join(EXPORT_TEMP_DIR, name);
+        const full = path.join(exportTempDir, name);
         const st = await fs.stat(full).catch(() => null);
         if (st && st.isFile() && now - st.mtimeMs > 24 * 60 * 60 * 1000) {
           await fs.unlink(full).catch(() => undefined);
@@ -493,8 +597,9 @@ app.whenReady().then(async () => {
   ipcMain.handle('export-stream:open', async (event, fileName: string) => {
     try {
       const safeName = path.basename(fileName || `export_${Date.now()}.mp4`);
-      await fs.mkdir(EXPORT_TEMP_DIR, { recursive: true });
-      const filePath = path.join(EXPORT_TEMP_DIR, safeName);
+      const exportTempDir = getExportTempDir();
+      await fs.mkdir(exportTempDir, { recursive: true });
+      const filePath = path.join(exportTempDir, safeName);
       const handle = await fs.open(filePath, 'w+');
       const streamId = `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
       const ownerId = event.sender.id;
@@ -617,10 +722,11 @@ app.whenReady().then(async () => {
   // ── 导出：纯 FFmpeg 快速导出（支持镂空壁纸/阴影/圆角 PNG 叠加 + 多线程 libx264）──
   ipcMain.handle('ffmpeg:fast-export', async (_event, options: FastExportOptions) => {
     try {
-      await fs.mkdir(EXPORT_TEMP_DIR, { recursive: true });
+      const exportTempDir = getExportTempDir();
+      await fs.mkdir(exportTempDir, { recursive: true });
       const safeOutPath = path.isAbsolute(options.outputPath)
         ? options.outputPath
-        : path.join(EXPORT_TEMP_DIR, path.basename(options.outputPath));
+        : path.join(exportTempDir, path.basename(options.outputPath));
       const result = await fastExport({
         ...options,
         outputPath: safeOutPath,
@@ -644,13 +750,17 @@ app.whenReady().then(async () => {
       const { BrowserWindow, dialog } = require('electron');
       const fsSync = require('node:fs');
       const parentWindow = BrowserWindow.getFocusedWindow();
-      
+      const exportTempDir = getExportTempDir();
+      const recordingsDir = getRecordingsDir();
+
       // 检查临时文件是否存在，并严格校验路径位于受控目录（防止路径穿越误删任意文件）
       const absoluteTempPath = path.resolve(
-        path.isAbsolute(tempPath) ? tempPath : path.join(EXPORT_TEMP_DIR, path.basename(tempPath))
+        path.isAbsolute(tempPath) ? tempPath : path.join(exportTempDir, path.basename(tempPath))
       );
       const allowedRoots = [
-        path.resolve(EXPORT_TEMP_DIR),
+        path.resolve(exportTempDir),
+        path.resolve(path.join(app.getPath('temp'), 'openscreenplus-exports')),
+        path.resolve(recordingsDir),
         path.resolve(RECORDINGS_DIR),
         path.resolve(process.cwd()),
       ];
@@ -666,28 +776,37 @@ app.whenReady().then(async () => {
         return { success: false, message: '找不到临时导出文件' };
       }
 
-      const result = await dialog.showSaveDialog(parentWindow!, {
-        title: 'Save Exported Video',
-        defaultPath: path.join(app.getPath('downloads'), fileName),
-        filters: [
-          { name: 'MP4 Video', extensions: ['mp4'] }
-        ],
-        properties: ['createDirectory', 'showOverwriteConfirmation']
-      });
+      let targetFilePath: string;
+      const defaultExportDir = getDefaultExportDir();
+      if (defaultExportDir) {
+        // 已配置默认导出路径：直接写入该目录，不再弹出保存对话框
+        await fs.mkdir(defaultExportDir, { recursive: true });
+        targetFilePath = path.join(defaultExportDir, path.basename(fileName || `export-${Date.now()}.mp4`));
+      } else {
+        const result = await dialog.showSaveDialog(parentWindow!, {
+          title: 'Save Exported Video',
+          defaultPath: path.join(app.getPath('downloads'), fileName),
+          filters: [
+            { name: 'MP4 Video', extensions: ['mp4'] }
+          ],
+          properties: ['createDirectory', 'showOverwriteConfirmation']
+        });
 
-      if (result.canceled || !result.filePath) {
-        return { success: false, cancelled: true };
+        if (result.canceled || !result.filePath) {
+          return { success: false, cancelled: true };
+        }
+        targetFilePath = result.filePath;
       }
 
       // 优先同盘瞬时移动，跨盘回退复制并删除临时文件
       try {
-        await fs.rename(absoluteTempPath, result.filePath);
+        await fs.rename(absoluteTempPath, targetFilePath);
       } catch {
-        await fs.copyFile(absoluteTempPath, result.filePath);
+        await fs.copyFile(absoluteTempPath, targetFilePath);
         await fs.unlink(absoluteTempPath).catch(() => undefined);
       }
 
-      return { success: true, path: result.filePath };
+      return { success: true, path: targetFilePath };
     } catch (err: unknown) {
       console.error('[FFmpegSave] 移动文件失败:', err);
       return { success: false, error: (err as Error).message };

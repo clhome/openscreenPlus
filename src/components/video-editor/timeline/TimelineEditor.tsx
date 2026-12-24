@@ -51,6 +51,7 @@ interface TimelineEditorProps {
   onSelectAnnotation?: (id: string | null) => void;
   aspectRatio: AspectRatio;
   onAspectRatioChange: (aspectRatio: AspectRatio) => void;
+  defaultZoomDurationMs?: number;
 }
 
 interface TimelineScaleConfig {
@@ -510,6 +511,7 @@ export default function TimelineEditor({
   onSelectAnnotation,
   aspectRatio,
   onAspectRatioChange,
+  defaultZoomDurationMs = 5000,
 }: TimelineEditorProps) {
   const { t } = useTranslation();
   const totalMs = useMemo(() => Math.max(0, Math.round(videoDuration * 1000)), [videoDuration]);
@@ -644,7 +646,8 @@ export default function TimelineEditor({
       return;
     }
 
-    const defaultDuration = Math.min(1000, totalMs);
+    const targetDuration = Math.max(500, defaultZoomDurationMs);
+    const defaultDuration = Math.min(targetDuration, totalMs);
     if (defaultDuration <= 0) {
       return;
     }
@@ -665,9 +668,9 @@ export default function TimelineEditor({
       return;
     }
 
-    const actualDuration = Math.min(1000, gapToNext);
+    const actualDuration = Math.min(targetDuration, gapToNext);
     onZoomAdded({ start: startPos, end: startPos + actualDuration });
-  }, [videoDuration, totalMs, currentTimeMs, zoomRegions, onZoomAdded]);
+  }, [videoDuration, totalMs, currentTimeMs, zoomRegions, defaultZoomDurationMs, onZoomAdded, t]);
 
   const handleAddTrim = useCallback(() => {
     if (!videoDuration || videoDuration === 0 || totalMs === 0 || !onTrimAdded) {

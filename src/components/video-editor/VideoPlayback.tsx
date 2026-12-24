@@ -44,6 +44,8 @@ interface VideoPlaybackProps {
   onAnnotationSizeChange?: (id: string, size: { width: number; height: number }) => void;
   zoomMode?: ZoomMode;
   mouseData?: MouseData | null;
+  zoomFadeInMs?: number;
+  zoomFadeOutMs?: number;
 }
 
 export interface VideoPlaybackRef {
@@ -85,6 +87,8 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(({
   onAnnotationSizeChange,
   zoomMode = 'fixed',
   mouseData = null,
+  zoomFadeInMs = 600,
+  zoomFadeOutMs = 600,
 }, ref) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -123,6 +127,8 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(({
   const zoomModeRef = useRef(zoomMode);
   // 录制的鼠标数据
   const mouseDataRef = useRef<MouseData | null>(mouseData);
+  const zoomFadeInMsRef = useRef(zoomFadeInMs);
+  const zoomFadeOutMsRef = useRef(zoomFadeOutMs);
 
   const clampFocusToStage = useCallback((focus: ZoomFocus, depth: ZoomDepth) => {
     return clampFocusToStageUtil(focus, depth, stageSizeRef.current);
@@ -346,6 +352,14 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(({
   useEffect(() => {
     mouseDataRef.current = mouseData;
   }, [mouseData]);
+
+  useEffect(() => {
+    zoomFadeInMsRef.current = zoomFadeInMs;
+  }, [zoomFadeInMs]);
+
+  useEffect(() => {
+    zoomFadeOutMsRef.current = zoomFadeOutMs;
+  }, [zoomFadeOutMs]);
 
   useEffect(() => {
     if (!pixiReady || !videoReady) return;
@@ -651,7 +665,12 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(({
     };
 
     const ticker = () => {
-      const { region, strength } = findDominantRegion(zoomRegionsRef.current, currentTimeRef.current);
+      const { region, strength } = findDominantRegion(
+        zoomRegionsRef.current,
+        currentTimeRef.current,
+        zoomFadeInMsRef.current,
+        zoomFadeOutMsRef.current
+      );
 
       const defaultFocus = DEFAULT_FOCUS;
       let targetScaleFactor = 1;

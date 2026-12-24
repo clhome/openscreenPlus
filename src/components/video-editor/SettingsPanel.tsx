@@ -12,7 +12,7 @@ import { Trash2, Download, Crop, X, Upload } from "lucide-react";
 import { toast } from "sonner";
 import type { ZoomDepth, CropRegion, AnnotationRegion, AnnotationType, ZoomMode } from "./types";
 import { CropControl } from "./CropControl";
-import { KeyboardShortcutsHelp } from "./KeyboardShortcutsHelp";
+import { KeyboardShortcutsHelp, type EditorAppSettings } from "./KeyboardShortcutsHelp";
 import { AnnotationSettingsPanel } from "./AnnotationSettingsPanel";
 
 import { type AspectRatio } from "@/utils/aspectRatioUtils";
@@ -81,6 +81,7 @@ interface SettingsPanelProps {
 
   zoomMode?: ZoomMode;
   onZoomModeChange?: (mode: ZoomMode) => void;
+  onAppSettingsChange?: (settings: EditorAppSettings) => void;
 }
 
 export default SettingsPanel;
@@ -129,6 +130,7 @@ export function SettingsPanel({
 
   zoomMode: _zoomMode = 'fixed',
   onZoomModeChange: _onZoomModeChange,
+  onAppSettingsChange,
 }: SettingsPanelProps) {
   const { t } = useTranslation();
   const [wallpaperPaths, setWallpaperPaths] = useState<string[]>([]);
@@ -249,7 +251,7 @@ export function SettingsPanel({
                 {ZOOM_DEPTH_OPTIONS.find(o => o.depth === selectedZoomDepth)?.label} {t('common.active')}
               </span>
             )}
-            <KeyboardShortcutsHelp />
+            <KeyboardShortcutsHelp onAppSettingsChange={onAppSettingsChange} />
           </div>
         </div>
         <div className="grid grid-cols-6 gap-2">

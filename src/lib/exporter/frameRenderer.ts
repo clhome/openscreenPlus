@@ -23,6 +23,8 @@ export interface FrameRenderConfig {
   previewWidth?: number;
   previewHeight?: number;
   sharpenEnabled?: boolean;
+  zoomFadeInMs?: number;
+  zoomFadeOutMs?: number;
 }
 
 interface AnimationState {
@@ -655,7 +657,12 @@ export class FrameRenderer {
   private updateAnimationState(timeMs: number): void {
     if (!this.layoutCache) return;
 
-    const { region, strength } = findDominantRegion(this.config.zoomRegions, timeMs);
+    const { region, strength } = findDominantRegion(
+      this.config.zoomRegions,
+      timeMs,
+      this.config.zoomFadeInMs ?? 600,
+      this.config.zoomFadeOutMs ?? 600
+    );
 
     const defaultFocus = DEFAULT_FOCUS;
     let targetScaleFactor = 1;

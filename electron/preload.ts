@@ -189,7 +189,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
       videoRect?: { x: number; y: number; width: number; height: number };
       cropRect?: { sx: number; sy: number; sw: number; sh: number };
       segments?: Array<{ start: number; end: number }>;
-      zoomRegions?: Array<{ startSec: number; endSec: number; scale: number; focusX: number; focusY: number }>;
+      zoomRegions?: Array<{ startSec: number; endSec: number; scale: number; focusX: number; focusY: number; fadeInSec?: number; fadeOutSec?: number }>;
       hasAudio?: boolean;
       encoderMode?: 'cpu' | 'auto';
     }) => ipcRenderer.invoke('ffmpeg:fast-export', options),
@@ -212,6 +212,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
     close: (streamId: string) => ipcRenderer.invoke('export-stream:close', streamId),
     abort: (streamId: string) => ipcRenderer.invoke('export-stream:abort', streamId),
   },
+
+  getAppSettings: () => ipcRenderer.invoke('get-app-settings'),
+  setAppSettings: (settings: {
+    zoomDefaultDurationMs?: number;
+    zoomFadeInMs?: number;
+    zoomFadeOutMs?: number;
+    defaultExportDir?: string;
+    tempDir?: string;
+  }) => ipcRenderer.invoke('set-app-settings', settings),
+  selectDirectory: (title?: string) => ipcRenderer.invoke('select-directory', title),
 
   // ── 主机硬件画像探测（用于自动推荐最优导出方案） ───────────────
   getHardwareProfile: () => ipcRenderer.invoke('get-hardware-profile'),

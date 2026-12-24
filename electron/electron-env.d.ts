@@ -102,7 +102,7 @@ interface Window {
         videoRect?: { x: number; y: number; width: number; height: number };
         cropRect?: { sx: number; sy: number; sw: number; sh: number };
         segments?: Array<{ start: number; end: number }>;
-        zoomRegions?: Array<{ startSec: number; endSec: number; scale: number; focusX: number; focusY: number }>;
+        zoomRegions?: Array<{ startSec: number; endSec: number; scale: number; focusX: number; focusY: number; fadeInSec?: number; fadeOutSec?: number }>;
         hasAudio?: boolean;
         encoderMode?: 'cpu' | 'auto';
       }) => Promise<{ success: boolean; outputPath?: string; error?: string }>;
@@ -117,6 +117,32 @@ interface Window {
       close: (streamId: string) => Promise<{ ok: boolean; filePath?: string; error?: string }>;
       abort: (streamId: string) => Promise<{ ok: boolean; error?: string }>;
     };
+    getAppSettings: () => Promise<{
+      zoomDefaultDurationMs: number;
+      zoomFadeInMs: number;
+      zoomFadeOutMs: number;
+      defaultExportDir: string;
+      tempDir: string;
+      resolvedTempDir: string;
+    }>;
+    setAppSettings: (settings: {
+      zoomDefaultDurationMs?: number;
+      zoomFadeInMs?: number;
+      zoomFadeOutMs?: number;
+      defaultExportDir?: string;
+      tempDir?: string;
+    }) => Promise<{
+      success: boolean;
+      settings: {
+        zoomDefaultDurationMs: number;
+        zoomFadeInMs: number;
+        zoomFadeOutMs: number;
+        defaultExportDir: string;
+        tempDir: string;
+        resolvedTempDir: string;
+      };
+    }>;
+    selectDirectory: (title?: string) => Promise<{ success: boolean; path?: string; cancelled?: boolean; error?: string }>;
     // 主机硬件画像探测
     getHardwareProfile: () => Promise<{
       platform: string;

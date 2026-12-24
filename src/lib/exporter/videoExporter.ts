@@ -30,6 +30,8 @@ export interface VideoExporterConfig extends ExportConfig {
   previewWidth?: number;
   previewHeight?: number;
   exportStrategy?: ExportStrategy;
+  zoomFadeInMs?: number;
+  zoomFadeOutMs?: number;
   onProgress?: (progress: ExportProgress) => void;
 }
 
@@ -171,6 +173,8 @@ export class VideoExporter {
         previewWidth: this.config.previewWidth,
         previewHeight: this.config.previewHeight,
         sharpenEnabled: true,
+        zoomFadeInMs: this.config.zoomFadeInMs,
+        zoomFadeOutMs: this.config.zoomFadeOutMs,
       });
       await this.renderer.initialize();
 
@@ -877,7 +881,11 @@ export class VideoExporter {
       scale: number;
       focusX: number;
       focusY: number;
+      fadeInSec: number;
+      fadeOutSec: number;
     }> = [];
+    const fadeInSec = (this.config.zoomFadeInMs ?? 600) / 1000;
+    const fadeOutSec = (this.config.zoomFadeOutMs ?? 600) / 1000;
     if (this.config.zoomRegions && this.config.zoomRegions.length > 0) {
       for (const zr of this.config.zoomRegions) {
         const zStart = zr.startMs / 1000;
@@ -894,6 +902,8 @@ export class VideoExporter {
               scale,
               focusX: zr.focus.cx,
               focusY: zr.focus.cy,
+              fadeInSec,
+              fadeOutSec,
             });
           }
           cumOut += Math.max(0, seg.end - seg.start);

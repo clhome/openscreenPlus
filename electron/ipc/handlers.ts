@@ -7,7 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { RECORDINGS_DIR } from '../main'
+import { getRecordingsDir, getDefaultExportDir } from '../main'
 import { uIOhook, UiohookMouseEvent } from 'uiohook-napi'
 import { remuxToMp4 } from '../ffmpegExport'
 import { nativeRecorder } from '../nativeRecorder'
@@ -185,13 +185,15 @@ export function registerIpcHandlers(
 
   ipcMain.handle('store-recorded-video', async (_: unknown, videoData: ArrayBuffer, fileName: string) => {
     try {
-      let videoPath = path.join(RECORDINGS_DIR, fileName)
+      const recordingsDir = getRecordingsDir()
+      await fs.mkdir(recordingsDir, { recursive: true })
+      let videoPath = path.join(recordingsDir, fileName)
       await fs.writeFile(videoPath, Buffer.from(videoData))
 
       // 录制后闪电混流：将 webm 重建索引并无损转封装为带有 faststart 的 mp4，以极大提升编辑器寻址性能
       if (fileName.endsWith('.webm')) {
         const mp4FileName = fileName.replace(/\.webm$/, '.mp4')
-        const mp4Path = path.join(RECORDINGS_DIR, mp4FileName)
+        const mp4Path = path.join(recordingsDir, mp4FileName)
         
         try {
           const remuxResult = await remuxToMp4(videoPath, mp4Path)
@@ -212,7 +214,7 @@ export function registerIpcHandlers(
       // 保存鼠标位置和点击数据
       if (mousePositions.length > 0 || mouseClicks.length > 0) {
         const mouseDataFileName = fileName.replace(/\.[^.]+$/, '.mouse.json')
-        const mouseDataPath = path.join(RECORDINGS_DIR, mouseDataFileName)
+        const mouseDataPath = path.join(recordingsDir, mouseDataFileName)
         await fs.writeFile(mouseDataPath, JSON.stringify({
           version: 2,  // 升级到 v2，包含点击数据
           frameRate: 30,
@@ -244,7 +246,9 @@ export function registerIpcHandlers(
 
   ipcMain.handle('get-recorded-video-path', async () => {
     try {
-      const files = await fs.readdir(RECORDINGS_DIR)
+      const recordingsDir = getRecordingsDir()
+      await fs.mkdir(recordingsDir, { recursive: true })
+      const files = await fs.readdir(recordingsDir)
       const videoFiles = files.filter(file => file.endsWith('.mp4') || file.endsWith('.webm'))
 
       if (videoFiles.length === 0) {
@@ -252,7 +256,7 @@ export function registerIpcHandlers(
       }
 
       const latestVideo = videoFiles.sort().reverse()[0]
-      const videoPath = path.join(RECORDINGS_DIR, latestVideo)
+      const videoPath = path.join(recordingsDir, latestVideo)
 
       return { success: true, path: videoPath }
     } catch (error) {
@@ -275,8 +279,10 @@ export function registerIpcHandlers(
     if (!selectedSource) {
       return { success: false, error: '请先选择录制源' }
     }
+    const recordingsDir = getRecordingsDir()
+    await fs.mkdir(recordingsDir, { recursive: true })
     const fileName = `recording-${Date.now()}.mp4`
-    const outputPath = path.join(RECORDINGS_DIR, fileName)
+    const outputPath = path.join(recordingsDir, fileName)
     return await nativeRecorder.start({
       outputPath,
       sourceId: selectedSource.id,
@@ -471,6 +477,18 @@ export function registerIpcHandlers(
 
   ipcMain.handle('save-exported-video', async (_: unknown, videoData: ArrayBuffer, fileName: string) => {
     try {
+      const defaultExportDir = getDefaultExportDir();
+      if (defaultExportDir) {
+        await fs.mkdir(defaultExportDir, { recursive: true });
+        const targetPath = path.join(defaultExportDir, path.basename(fileName || `export-${Date.now()}.mp4`));
+        await fs.writeFile(targetPath, Buffer.from(videoData));
+        return {
+          success: true,
+          path: targetPath,
+          message: 'Video exported successfully'
+        };
+      }
+
       // Get focused window to use as parent for the dialog
       // This allows the system dialog to be properly sized and modal
       const { BrowserWindow } = require('electron');
@@ -513,7 +531,7 @@ export function registerIpcHandlers(
     try {
       const result = await dialog.showOpenDialog({
         title: 'Select Video File',
-        defaultPath: RECORDINGS_DIR,
+        defaultPath: getRecordingsDir(),
         filters: [
           { name: 'Video Files', extensions: ['webm', 'mp4', 'mov', 'avi', 'mkv'] },
           { name: 'All Files', extensions: ['*'] }

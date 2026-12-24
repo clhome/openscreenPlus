@@ -452,7 +452,15 @@ export interface FastExportOptions {
   /** 剪辑保留片段（秒）；未传或仅完整一段时走音频直通 */
   segments?: Array<{ start: number; end: number }>;
   /** 动态缩放区域（已映射到剪辑后时间轴，单位：秒） */
-  zoomRegions?: Array<{ startSec: number; endSec: number; scale: number; focusX: number; focusY: number }>;
+  zoomRegions?: Array<{
+    startSec: number;
+    endSec: number;
+    scale: number;
+    focusX: number;
+    focusY: number;
+    fadeInSec?: number;
+    fadeOutSec?: number;
+  }>;
   /** 是否包含音频轨（配合 segments 裁剪时使用） */
   hasAudio?: boolean;
   /** 编码模式：'cpu' 强制多线程 libx264 superfast，'auto' 自动按 GPU 选择 */
@@ -607,12 +615,23 @@ export function fastExport(options: FastExportOptions): Promise<{ success: boole
         for (let i = zoomRegions.length - 1; i >= 0; i--) {
           const r = zoomRegions[i];
           const dur = Math.max(0.02, r.endSec - r.startSec);
-          const tr = Math.min(0.6, dur / 2);
+          let inSec = Math.max(0, r.fadeInSec ?? 0.6);
+          let outSec = Math.max(0, r.fadeOutSec ?? 0.6);
+          if (inSec + outSec > dur && inSec + outSec > 0) {
+            const ratio = dur / (inSec + outSec);
+            inSec *= ratio;
+            outSec *= ratio;
+          }
           const s = r.startSec.toFixed(4);
           const e = r.endSec.toFixed(4);
-          const trS = tr.toFixed(4);
           const delta = Math.max(0, r.scale - 1).toFixed(4);
-          const u = `min(clip((it-${s})/${trS}\\,0\\,1)\\,clip((${e}-it)/${trS}\\,0\\,1))`;
+          const inExpr = inSec <= 0.001
+            ? `gte(it\\,${s})`
+            : `clip((it-${s})/${inSec.toFixed(4)}\\,0\\,1)`;
+          const outExpr = outSec <= 0.001
+            ? `lte(it\\,${e})`
+            : `clip((${e}-it)/${outSec.toFixed(4)}\\,0\\,1)`;
+          const u = `min(${inExpr}\\,${outExpr})`;
           zTerms.push(`${delta}*(${u}*${u}*(3-2*${u}))`);
           fxExpr = `if(between(it\\,${s}\\,${e})\\,${r.focusX.toFixed(4)}\\,${fxExpr})`;
           fyExpr = `if(between(it\\,${s}\\,${e})\\,${r.focusY.toFixed(4)}\\,${fyExpr})`;
