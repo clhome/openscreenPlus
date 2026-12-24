@@ -56,6 +56,7 @@ export interface VideoPlaybackRef {
   containerRef: React.RefObject<HTMLDivElement>;
   play: () => Promise<void>;
   pause: () => void;
+  getHoverFocus: () => ZoomFocus | null;
 }
 
 const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(({
@@ -107,6 +108,7 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(({
   const animationStateRef = useRef({ scale: 1, focusX: DEFAULT_FOCUS.cx, focusY: DEFAULT_FOCUS.cy });
   const blurFilterRef = useRef<BlurFilter | null>(null);
   const isDraggingFocusRef = useRef(false);
+  const hoverFocusRef = useRef<ZoomFocus | null>(null);
   const stageSizeRef = useRef({ width: 0, height: 0 });
   const videoSizeRef = useRef({ width: 0, height: 0 });
   const baseScaleRef = useRef(1);
@@ -247,6 +249,7 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(({
       }
       video.pause();
     },
+    getHoverFocus: () => hoverFocusRef.current,
   }));
 
   const updateFocusFromClientPoint = (clientX: number, clientY: number) => {
@@ -858,10 +861,28 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(({
     ? { backgroundImage: `url(${resolvedWallpaper || ''})` }
     : { background: resolvedWallpaper || '' };
 
+  const handleStagePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (!rect.width || !rect.height) {
+      hoverFocusRef.current = null;
+      return;
+    }
+    hoverFocusRef.current = {
+      cx: clamp01((event.clientX - rect.left) / rect.width),
+      cy: clamp01((event.clientY - rect.top) / rect.height),
+    };
+  };
+
+  const handleStagePointerLeave = () => {
+    hoverFocusRef.current = null;
+  };
+
   return (
     <div
       className="relative rounded-sm overflow-hidden"
       style={{ width: '100%', aspectRatio: formatAspectRatioForCSS(aspectRatio) }}
+      onPointerMove={handleStagePointerMove}
+      onPointerLeave={handleStagePointerLeave}
     >
       {/* Background layer - always render as DOM element with blur */}
       <div

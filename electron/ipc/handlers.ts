@@ -359,12 +359,20 @@ export function registerIpcHandlers(
       recordingSourceBounds = null
 
       if (selectedSource) {
+        const displays = screen.getAllDisplays() as Array<{ id: number; bounds: { x: number; y: number; width: number; height: number } }>
         // 检查是否是显示器录制
         if (selectedSource.display_id) {
-          const displays = screen.getAllDisplays()
-          const targetDisplay = displays.find((d: any) => String(d.id) === selectedSource.display_id)
+          const targetDisplay = displays.find((d) => String(d.id) === String(selectedSource.display_id))
           if (targetDisplay) {
             recordingSourceBounds = targetDisplay.bounds
+          }
+        }
+
+        // 若 display_id 缺失但 source.id 为 screen:<index>:...，按显示器索引匹配
+        if (!recordingSourceBounds && typeof selectedSource.id === 'string' && selectedSource.id.startsWith('screen:')) {
+          const idx = Number.parseInt(selectedSource.id.split(':')[1] || '0', 10)
+          if (Number.isFinite(idx) && idx >= 0 && idx < displays.length) {
+            recordingSourceBounds = displays[idx].bounds
           }
         }
 

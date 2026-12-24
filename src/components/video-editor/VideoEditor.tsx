@@ -260,18 +260,33 @@ export default function VideoEditor() {
     const id = `zoom-${nextZoomIdRef.current++}`;
     let initialFocus: ZoomFocus = { cx: 0.5, cy: 0.5 };
 
-    // 优先以当前插入时间点的录制鼠标位置为中心；若鼠标靠近屏幕边缘，按边缘作为底线防越界
-    if (mouseData && mouseData.positions.length > 0) {
-      const video = videoPlaybackRef.current?.video;
-      const videoWidth = video?.videoWidth || 1920;
-      const videoHeight = video?.videoHeight || 1080;
+    const video = videoPlaybackRef.current?.video;
+    const videoWidth = video?.videoWidth || 1920;
+    const videoHeight = video?.videoHeight || 1080;
+
+    // 1. 优先跟随当前悬停在视频预览画面上的鼠标指针位置
+    let rawFocus: ZoomFocus | null = videoPlaybackRef.current?.getHoverFocus() ?? null;
+
+    // 2. 若鼠标不在预览画面内（如点击时间轴按钮插入），回退到该时间点录制到的鼠标位置
+    if (!rawFocus && mouseData && mouseData.positions.length > 0) {
       const mousePos = getMousePositionAtTime(mouseData, span.start, videoWidth, videoHeight);
       if (mousePos) {
-        initialFocus = clampFocusToStage(mousePos, DEFAULT_ZOOM_DEPTH, {
-          width: videoWidth,
-          height: videoHeight,
-        });
+        // 若画面被裁剪，将原始录制坐标映射到裁剪后的可见区域内
+        const cropW = cropRegion.width > 0 ? cropRegion.width : 1;
+        const cropH = cropRegion.height > 0 ? cropRegion.height : 1;
+        rawFocus = {
+          cx: Math.max(0, Math.min(1, (mousePos.cx - cropRegion.x) / cropW)),
+          cy: Math.max(0, Math.min(1, (mousePos.cy - cropRegion.y) / cropH)),
+        };
       }
+    }
+
+    // 若鼠标靠近画面边缘，按边缘作为底线防越界
+    if (rawFocus) {
+      initialFocus = clampFocusToStage(rawFocus, DEFAULT_ZOOM_DEPTH, {
+        width: videoWidth,
+        height: videoHeight,
+      });
     }
 
     const newRegion: ZoomRegion = {
@@ -285,7 +300,7 @@ export default function VideoEditor() {
     setSelectedZoomId(id);
     setSelectedTrimId(null);
     setSelectedAnnotationId(null);
-  }, [mouseData]);
+  }, [mouseData, cropRegion]);
 
   const handleTrimAdded = useCallback((span: Span) => {
     const id = `trim-${nextTrimIdRef.current++}`;
