@@ -90,6 +90,9 @@ export class MP4Demuxer {
   private onDone: () => void;
   private videoTrackId = 0;
   private audioTrackId = 0;
+  private configSent = false;
+  private audioConfigSent = false;
+  private extractedVideoSamples = 0;
   private getDecodeQueueSize?: () => number;
 
   constructor(
@@ -120,42 +123,52 @@ export class MP4Demuxer {
     const MP4B = getMP4Box();
     this.file = MP4B.createFile();
 
-    this.file.onReady = (info: MP4Info) => {
+    this.bindFileCallbacks(this.file);
+    void this.startDemux(uri);
+  }
+
+  private bindFileCallbacks(file: MP4BoxFile): void {
+    file.onReady = (info: MP4Info) => {
       const videoTrack = info.videoTracks[0];
       if (!videoTrack || !videoTrack.video) {
-        this.onDone();
         return;
       }
       this.videoTrackId = videoTrack.id;
 
-      const config: VideoDecoderConfig = {
-        codec: videoTrack.codec.startsWith('vp08') ? 'vp8' : videoTrack.codec,
-        codedHeight: videoTrack.video.height,
-        codedWidth: videoTrack.video.width,
-        description: this.videoDescription(videoTrack),
-      };
-
-      this.onConfig(config);
-      this.file.setExtractionOptions(this.videoTrackId);
+      if (!this.configSent) {
+        this.configSent = true;
+        const config: VideoDecoderConfig = {
+          codec: videoTrack.codec.startsWith('vp08') ? 'vp8' : videoTrack.codec,
+          codedHeight: videoTrack.video.height,
+          codedWidth: videoTrack.video.width,
+          description: this.videoDescription(file, videoTrack),
+        };
+        this.onConfig(config);
+      }
+      file.setExtractionOptions(this.videoTrackId, undefined, { nbSamples: 120 });
 
       // 流式提取原生音频轨（支持无 Trim 场景零解码、零内存尖峰直通）
       const audioTrack = info.audioTracks?.[0];
       if (audioTrack && audioTrack.audio && this.onAudioConfig && this.onAudioChunk) {
         this.audioTrackId = audioTrack.id;
-        this.onAudioConfig({
-          codec: audioTrack.codec || 'mp4a.40.2',
-          sampleRate: audioTrack.audio.sample_rate || 48_000,
-          numberOfChannels: audioTrack.audio.channel_count || 2,
-          description: this.audioDescription(audioTrack),
-        });
-        this.file.setExtractionOptions(this.audioTrackId);
+        if (!this.audioConfigSent) {
+          this.audioConfigSent = true;
+          this.onAudioConfig({
+            codec: audioTrack.codec || 'mp4a.40.2',
+            sampleRate: audioTrack.audio.sample_rate || 48_000,
+            numberOfChannels: audioTrack.audio.channel_count || 2,
+            description: this.audioDescription(file, audioTrack),
+          });
+        }
+        file.setExtractionOptions(this.audioTrackId, undefined, { nbSamples: 120 });
       }
 
-      this.file.start();
+      file.start();
     };
 
-    this.file.onSamples = (id: number, _user: unknown, samples: MP4Sample[]) => {
+    file.onSamples = (id: number, _user: unknown, samples: MP4Sample[]) => {
       if (id === this.videoTrackId) {
+        this.extractedVideoSamples += samples.length;
         for (const sample of samples) {
           this.onChunk(
             new EncodedVideoChunk({
@@ -179,54 +192,143 @@ export class MP4Demuxer {
         }
       }
     };
-
-    fetch(uri)
-      .then(async (res) => {
-        const reader = res.body?.getReader();
-        if (!reader) {
-          this.onDone();
-          return;
-        }
-        let offset = 0;
-
-        const read = async () => {
-          const { done, value } = await reader.read();
-          if (done) {
-            this.file.flush();
-            setTimeout(() => this.onDone(), 50);
-            return;
-          }
-
-          const rawBuf =
-            value.byteOffset === 0 && value.byteLength === value.buffer.byteLength
-              ? value.buffer
-              : value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
-          const buf = rawBuf as ArrayBuffer & { fileStart?: number };
-          buf.fileStart = offset;
-          offset += buf.byteLength;
-
-          this.file.appendBuffer(buf);
-
-          const waitDecoded = () => {
-            if (this.getDecodeQueueSize && this.getDecodeQueueSize() > 30) {
-              setTimeout(waitDecoded, 8);
-            } else {
-              void read();
-            }
-          };
-          waitDecoded();
-        };
-
-        void read();
-      })
-      .catch((e) => {
-        console.error('[MP4Demuxer] Fetch failed:', e);
-        this.onDone();
-      });
   }
 
-  private videoDescription(track: MP4TrackInfo): Uint8Array | undefined {
-    const trak = this.file.getTrackById(track.id);
+  private async startDemux(uri: string): Promise<void> {
+    try {
+      const res = await fetch(uri);
+      const reader = res.body?.getReader();
+      if (!reader) {
+        this.onDone();
+        return;
+      }
+      let offset = 0;
+
+      let streamDone = false;
+      while (!streamDone) {
+        const { done, value } = await reader.read();
+        if (done) {
+          streamDone = true;
+          this.file.flush();
+          break;
+        }
+
+        const rawBuf =
+          value.byteOffset === 0 && value.byteLength === value.buffer.byteLength
+            ? value.buffer
+            : value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+        const buf = rawBuf as ArrayBuffer & { fileStart?: number };
+        buf.fileStart = offset;
+        offset += buf.byteLength;
+
+        this.file.appendBuffer(buf);
+
+        while (this.getDecodeQueueSize && this.getDecodeQueueSize() > 30) {
+          await new Promise((r) => setTimeout(r, 8));
+        }
+      }
+
+      // 兼容非 faststart MP4（moov 位于文件末尾，如 Windows MediaTranscoder 录制的 MP4）：
+      // MP4Box.js 流式分块读取时会跳过尚未索引的 mdat 导致提取 0 帧，需以完整缓冲一次性提取
+      if (this.extractedVideoSamples === 0) {
+        await this.extractNonFastStartMp4(uri);
+      }
+
+      setTimeout(() => this.onDone(), 50);
+    } catch (e) {
+      console.error('[MP4Demuxer] Fetch failed:', e);
+      this.onDone();
+    }
+  }
+
+  private async extractNonFastStartMp4(uri: string): Promise<void> {
+    const res = await fetch(uri);
+    const fullBuf = (await res.arrayBuffer()) as ArrayBuffer & { fileStart?: number };
+    fullBuf.fileStart = 0;
+
+    const MP4B = getMP4Box();
+    const fallbackFile = MP4B.createFile();
+    const queuedVideo: EncodedVideoChunk[] = [];
+    const queuedAudio: EncodedAudioChunk[] = [];
+
+    fallbackFile.onReady = (info: MP4Info) => {
+      const videoTrack = info.videoTracks[0];
+      if (!videoTrack || !videoTrack.video) return;
+      this.videoTrackId = videoTrack.id;
+
+      if (!this.configSent) {
+        this.configSent = true;
+        this.onConfig({
+          codec: videoTrack.codec.startsWith('vp08') ? 'vp8' : videoTrack.codec,
+          codedHeight: videoTrack.video.height,
+          codedWidth: videoTrack.video.width,
+          description: this.videoDescription(fallbackFile, videoTrack),
+        });
+      }
+      fallbackFile.setExtractionOptions(this.videoTrackId, undefined, { nbSamples: 200 });
+
+      const audioTrack = info.audioTracks?.[0];
+      if (audioTrack && audioTrack.audio && this.onAudioConfig && this.onAudioChunk) {
+        this.audioTrackId = audioTrack.id;
+        if (!this.audioConfigSent) {
+          this.audioConfigSent = true;
+          this.onAudioConfig({
+            codec: audioTrack.codec || 'mp4a.40.2',
+            sampleRate: audioTrack.audio.sample_rate || 48_000,
+            numberOfChannels: audioTrack.audio.channel_count || 2,
+            description: this.audioDescription(fallbackFile, audioTrack),
+          });
+        }
+        fallbackFile.setExtractionOptions(this.audioTrackId, undefined, { nbSamples: 200 });
+      }
+      fallbackFile.start();
+    };
+
+    fallbackFile.onSamples = (id: number, _user: unknown, samples: MP4Sample[]) => {
+      if (id === this.videoTrackId) {
+        this.extractedVideoSamples += samples.length;
+        for (const sample of samples) {
+          queuedVideo.push(
+            new EncodedVideoChunk({
+              type: sample.is_sync ? 'key' : 'delta',
+              timestamp: Math.round((1_000_000 * sample.cts) / sample.timescale),
+              duration: Math.round((1_000_000 * sample.duration) / sample.timescale),
+              data: sample.data,
+            })
+          );
+        }
+      } else if (id === this.audioTrackId) {
+        for (const sample of samples) {
+          queuedAudio.push(
+            new EncodedAudioChunk({
+              type: sample.is_sync ? 'key' : 'delta',
+              timestamp: Math.round((1_000_000 * sample.cts) / sample.timescale),
+              duration: Math.round((1_000_000 * sample.duration) / sample.timescale),
+              data: sample.data,
+            })
+          );
+        }
+      }
+    };
+
+    fallbackFile.appendBuffer(fullBuf);
+    fallbackFile.flush();
+
+    if (this.onAudioChunk) {
+      for (const aChunk of queuedAudio) {
+        this.onAudioChunk(aChunk);
+      }
+    }
+    for (const vChunk of queuedVideo) {
+      while (this.getDecodeQueueSize && this.getDecodeQueueSize() > 30) {
+        await new Promise((r) => setTimeout(r, 8));
+      }
+      this.onChunk(vChunk);
+    }
+  }
+
+  private videoDescription(file: MP4BoxFile, track: MP4TrackInfo): Uint8Array | undefined {
+    const trak = file.getTrackById(track.id);
     const MP4B = getMP4Box();
     for (const entry of trak.mdia.minf.stbl.stsd.entries) {
       const box = entry.avcC || entry.hvcC || entry.vpcC || entry.av1C;
@@ -239,9 +341,9 @@ export class MP4Demuxer {
     return undefined;
   }
 
-  private audioDescription(track: MP4TrackInfo): Uint8Array | undefined {
+  private audioDescription(file: MP4BoxFile, track: MP4TrackInfo): Uint8Array | undefined {
     try {
-      const trak = this.file.getTrackById(track.id);
+      const trak = file.getTrackById(track.id);
       for (const entry of trak.mdia.minf.stbl.stsd.entries) {
         const descs = entry.esds?.esd?.descs;
         if (descs) {

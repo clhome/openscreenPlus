@@ -333,6 +333,9 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(({
 
   useEffect(() => {
     motionBlurEnabledRef.current = motionBlurEnabled;
+    if (videoContainerRef.current && blurFilterRef.current) {
+      videoContainerRef.current.filters = motionBlurEnabled ? [blurFilterRef.current] : [];
+    }
   }, [motionBlurEnabled]);
 
   useEffect(() => {
@@ -562,7 +565,8 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(({
     blurFilter.quality = 3;
     blurFilter.resolution = app.renderer.resolution;
     blurFilter.blur = 0;
-    videoContainer.filters = [blurFilter];
+    // 默认不挂载全屏 BlurFilter，仅在开启动态模糊时按需挂载，避免编辑预览时无谓的 GPU 多 Pass 掉帧
+    videoContainer.filters = motionBlurEnabledRef.current ? [blurFilter] : [];
     blurFilterRef.current = blurFilter;
 
     layoutVideoContent();
@@ -674,8 +678,8 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(({
           let mousePos: { cx: number; cy: number } | null = null;
 
           if (mouseData && mouseData.positions.length > 0 && video) {
-            // 获取当前视频时间对应的鼠标位置
-            const currentTimeMs = currentTimeRef.current * 1000;
+            // currentTimeRef.current 已是毫秒（由 videoEventHandlers 维护）
+            const currentTimeMs = currentTimeRef.current;
             const videoWidth = video.videoWidth || 1920;
             const videoHeight = video.videoHeight || 1080;
 

@@ -10,7 +10,10 @@ use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat, in
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u32 = 2;
 pub const AUDIO_BITS_PER_SAMPLE: u32 = 16;
-const MAX_QUEUE_BYTES: usize = (AUDIO_SAMPLE_RATE as usize) * (AUDIO_CHANNELS as usize) * 2 * 2; // 最多缓存 2 秒
+pub const AUDIO_BLOCK_ALIGN: usize =
+    (AUDIO_CHANNELS as usize) * (AUDIO_BITS_PER_SAMPLE as usize) / 8;
+const MAX_QUEUE_BYTES: usize = (AUDIO_SAMPLE_RATE as usize) * AUDIO_BLOCK_ALIGN * 2; // 最多缓存 2 秒
+const MAX_LATENCY_BYTES: usize = (AUDIO_SAMPLE_RATE as usize) * AUDIO_BLOCK_ALIGN / 5; // 超过 200ms 积压时裁剪旧数据防漂移
 
 struct TrackCapture {
     queue: Arc<Mutex<VecDeque<u8>>>,
@@ -220,24 +223,36 @@ impl AudioMixerCapture {
         }))
     }
 
-    /// 拉取当前可用的混音 PCM（按 4 字节立体声帧对齐）
-    pub fn drain_pcm(&self) -> Vec<u8> {
-        let sys_bytes = self
-            .system_track
-            .as_ref()
-            .map(drain_aligned)
-            .unwrap_or_default();
-        let mic_bytes = self
-            .mic_track
-            .as_ref()
-            .map(drain_aligned)
-            .unwrap_or_default();
+    /// 按目标立体声采样帧数精确拉取混音 PCM；不足部分自动补 0 静音，确保单调时间轴零漂移
+    pub fn drain_exact_frames(&self, frames: usize) -> Vec<u8> {
+        let needed_bytes = frames.saturating_mul(AUDIO_BLOCK_ALIGN);
+        if needed_bytes == 0 {
+            return Vec::new();
+        }
 
-        match (sys_bytes.is_empty(), mic_bytes.is_empty()) {
-            (true, true) => Vec::new(),
-            (false, true) => sys_bytes,
-            (true, false) => mic_bytes,
-            (false, false) => mix_i16_stereo(&sys_bytes, &mic_bytes),
+        match (&self.system_track, &self.mic_track) {
+            (Some(sys), Some(mic)) => {
+                let sys_bytes = drain_exact_bytes(sys, needed_bytes);
+                let mic_bytes = drain_exact_bytes(mic, needed_bytes);
+                mix_i16_stereo(&sys_bytes, &mic_bytes)
+            }
+            (Some(sys), None) => drain_exact_bytes(sys, needed_bytes),
+            (None, Some(mic)) => drain_exact_bytes(mic, needed_bytes),
+            (None, None) => vec![0u8; needed_bytes],
+        }
+    }
+
+    /// 丢弃当前所有未消费音频缓冲（用于首帧到达前或暂停期间）
+    pub fn discard_all(&self) {
+        if let Some(ref t) = self.system_track
+            && let Ok(mut q) = t.queue.lock()
+        {
+            q.clear();
+        }
+        if let Some(ref t) = self.mic_track
+            && let Ok(mut q) = t.queue.lock()
+        {
+            q.clear();
         }
     }
 
@@ -251,16 +266,35 @@ impl AudioMixerCapture {
     }
 }
 
-fn drain_aligned(track: &TrackCapture) -> Vec<u8> {
+fn drain_exact_bytes(track: &TrackCapture, needed_bytes: usize) -> Vec<u8> {
+    let mut out = vec![0u8; needed_bytes];
     if let Ok(mut q) = track.queue.lock() {
-        let aligned_len = q.len() & !3;
-        if aligned_len == 0 {
-            return Vec::new();
+        // 若队列积压过大（> needed + 200ms），丢弃最早的陈旧采样，保持实时同步
+        let max_keep = needed_bytes.saturating_add(MAX_LATENCY_BYTES);
+        if q.len() > max_keep {
+            let excess = (q.len() - needed_bytes) & !3;
+            let drop_len = excess.min(q.len());
+            q.drain(..drop_len);
         }
-        q.drain(..aligned_len).collect()
-    } else {
-        Vec::new()
+
+        let avail = q.len() & !3;
+        if avail >= needed_bytes {
+            for b in &mut out {
+                if let Some(v) = q.pop_front() {
+                    *b = v;
+                }
+            }
+        } else if avail > 0 {
+            // 不足时前段保留 0 静音，将刚采集到的最新声音右对齐至窗口末尾
+            let start = needed_bytes - avail;
+            for b in &mut out[start..] {
+                if let Some(v) = q.pop_front() {
+                    *b = v;
+                }
+            }
+        }
     }
+    out
 }
 
 fn mix_i16_stereo(a: &[u8], b: &[u8]) -> Vec<u8> {

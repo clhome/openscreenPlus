@@ -14,8 +14,60 @@ let mouseTrackingInterval: NodeJS.Timeout | null = null
 let mousePositions: Array<{ time: number; x: number; y: number }> = []
 let mouseClicks: Array<{ time: number; x: number; y: number; button: 'left' | 'right' | 'middle' }> = []
 let mouseTrackingStartTime: number = 0
+let mousePausedTotalMs: number = 0
+let mousePauseStartedAt: number | null = null
+let isMouseTrackingPaused: boolean = false
 let recordingSourceBounds: { x: number; y: number; width: number; height: number } | null = null
 let isRecordingMouse: boolean = false
+
+function getEffectiveMouseTimeMs(): number {
+  const now = mousePauseStartedAt ?? Date.now()
+  return Math.max(0, now - mouseTrackingStartTime - mousePausedTotalMs)
+}
+
+function pauseMouseTracking(): void {
+  if (isRecordingMouse && !isMouseTrackingPaused) {
+    isMouseTrackingPaused = true
+    mousePauseStartedAt = Date.now()
+  }
+}
+
+function resumeMouseTracking(): void {
+  if (isRecordingMouse && isMouseTrackingPaused) {
+    if (mousePauseStartedAt !== null) {
+      mousePausedTotalMs += Date.now() - mousePauseStartedAt
+      mousePauseStartedAt = null
+    }
+    isMouseTrackingPaused = false
+  }
+}
+
+function handleMouseDown(e: UiohookMouseEvent): void {
+  if (!isRecordingMouse || isMouseTrackingPaused) return
+
+  const time = getEffectiveMouseTimeMs()
+  const cursorPos = screen.getCursorScreenPoint()
+
+  let relativeX = cursorPos.x
+  let relativeY = cursorPos.y
+
+  if (recordingSourceBounds) {
+    relativeX = cursorPos.x - recordingSourceBounds.x
+    relativeY = cursorPos.y - recordingSourceBounds.y
+  }
+
+  let button: 'left' | 'right' | 'middle' = 'left'
+  if (e.button === 1) button = 'left'
+  else if (e.button === 2) button = 'right'
+  else if (e.button === 3) button = 'middle'
+
+  mouseClicks.push({
+    time,
+    x: relativeX,
+    y: relativeY,
+    button
+  })
+}
 
 export function registerIpcHandlers(
   createEditorWindow: () => void,
@@ -178,11 +230,19 @@ export function registerIpcHandlers(
   })
 
   ipcMain.handle('native-recorder:pause', async () => {
-    return await nativeRecorder.pause()
+    const res = await nativeRecorder.pause()
+    if (res.success) {
+      pauseMouseTracking()
+    }
+    return res
   })
 
   ipcMain.handle('native-recorder:resume', async () => {
-    return await nativeRecorder.resume()
+    const res = await nativeRecorder.resume()
+    if (res.success) {
+      resumeMouseTracking()
+    }
+    return res
   })
 
   ipcMain.handle('native-recorder:stop', async () => {
@@ -252,38 +312,14 @@ export function registerIpcHandlers(
       mousePositions = []
       mouseClicks = []
       mouseTrackingStartTime = Date.now()
+      mousePausedTotalMs = 0
+      mousePauseStartedAt = null
+      isMouseTrackingPaused = false
       isRecordingMouse = true
 
-      // 设置 uiohook 鼠标点击监听
-      uIOhook.on('mousedown', (e: UiohookMouseEvent) => {
-        if (!isRecordingMouse) return
-
-        const time = Date.now() - mouseTrackingStartTime
-        const cursorPos = screen.getCursorScreenPoint()
-
-        // 将屏幕坐标转换为相对于录制区域的坐标
-        let relativeX = cursorPos.x
-        let relativeY = cursorPos.y
-
-        if (recordingSourceBounds) {
-          relativeX = cursorPos.x - recordingSourceBounds.x
-          relativeY = cursorPos.y - recordingSourceBounds.y
-        }
-
-        // 判断按钮类型
-        let button: 'left' | 'right' | 'middle' = 'left'
-        if (e.button === 1) button = 'left'
-        else if (e.button === 2) button = 'right'
-        else if (e.button === 3) button = 'middle'
-
-        mouseClicks.push({
-          time,
-          x: relativeX,
-          y: relativeY,
-          button
-        })
-
-      })
+      // 设置 uiohook 鼠标点击监听（先移除旧监听防止多次录制叠加）
+      uIOhook.off('mousedown', handleMouseDown)
+      uIOhook.on('mousedown', handleMouseDown)
 
       // 启动 uiohook
       try {
@@ -294,8 +330,9 @@ export function registerIpcHandlers(
 
       // 每 33ms 记录一次鼠标位置（约 30fps）
       mouseTrackingInterval = setInterval(() => {
+        if (isMouseTrackingPaused) return
         const cursorPos = screen.getCursorScreenPoint()
-        const time = Date.now() - mouseTrackingStartTime
+        const time = getEffectiveMouseTimeMs()
 
         // 将屏幕坐标转换为相对于录制区域的坐标
         let relativeX = cursorPos.x
@@ -315,11 +352,15 @@ export function registerIpcHandlers(
     } else {
       // 停止录制时，停止鼠标追踪和点击监听
       isRecordingMouse = false
+      isMouseTrackingPaused = false
+      mousePauseStartedAt = null
 
       if (mouseTrackingInterval) {
         clearInterval(mouseTrackingInterval)
         mouseTrackingInterval = null
       }
+
+      uIOhook.off('mousedown', handleMouseDown)
 
       // 停止 uiohook
       try {

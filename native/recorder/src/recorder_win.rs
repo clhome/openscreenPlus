@@ -8,10 +8,6 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
-use windows_capture::encoder::{
-    AudioSettingsBuilder, ContainerSettingsBuilder, VideoEncoder, VideoSettingsBuilder,
-    VideoSettingsSubType,
-};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
 use windows_capture::monitor::Monitor;
@@ -22,18 +18,109 @@ use windows_capture::settings::{
 use windows_capture::window::Window;
 
 use crate::audio_win::{
-    AUDIO_BITS_PER_SAMPLE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioMixerCapture,
+    AUDIO_BITS_PER_SAMPLE, AUDIO_BLOCK_ALIGN, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioMixerCapture,
 };
+use crate::encoder_win::{EncoderConfig, TimedVideoEncoder, VideoCodec};
 use crate::protocol::{
     MonitorInfo, RecorderEvent, StartConfig, align_even_dimension, compute_high_clarity_bitrate,
 };
+
+/// 画面完全静止时每隔 200ms（2_000_000 * 100ns）补发一次心跳帧，确保时间轴连续
+const STATIC_FRAME_HEARTBEAT_TICKS: i64 = 2_000_000;
+
+/// 统一的单调有效录制时钟：
+/// - 在首帧到达时锁定起点，确保视频与音频 t=0 完全对齐
+/// - 暂停期间冻结，恢复后无缝续接，自动扣除全部暂停时长
+struct RecordingClock {
+    started_at: Option<Instant>,
+    paused_total: Duration,
+    pause_started_at: Option<Instant>,
+    stopped_duration: Option<Duration>,
+}
+
+impl RecordingClock {
+    fn new() -> Self {
+        Self {
+            started_at: None,
+            paused_total: Duration::ZERO,
+            pause_started_at: None,
+            stopped_duration: None,
+        }
+    }
+
+    fn is_started(&self) -> bool {
+        self.started_at.is_some()
+    }
+
+    fn start_if_needed(&mut self) -> Duration {
+        if self.started_at.is_none() {
+            self.started_at = Some(Instant::now());
+            return Duration::ZERO;
+        }
+        self.effective_duration()
+    }
+
+    fn effective_duration(&self) -> Duration {
+        if let Some(d) = self.stopped_duration {
+            return d;
+        }
+        let Some(start) = self.started_at else {
+            return Duration::ZERO;
+        };
+        let now = self.pause_started_at.unwrap_or_else(Instant::now);
+        now.saturating_duration_since(start)
+            .saturating_sub(self.paused_total)
+    }
+
+    fn pause(&mut self) {
+        if self.pause_started_at.is_none() {
+            self.pause_started_at = Some(Instant::now());
+        }
+    }
+
+    fn resume(&mut self) {
+        if let Some(pause_start) = self.pause_started_at.take()
+            && self.started_at.is_some()
+        {
+            self.paused_total += pause_start.elapsed();
+        }
+    }
+
+    fn freeze_at_stop(&mut self) -> Duration {
+        if let Some(pause_start) = self.pause_started_at.take()
+            && self.started_at.is_some()
+        {
+            self.paused_total += pause_start.elapsed();
+        }
+        let final_dur = self.effective_duration();
+        self.stopped_duration = Some(final_dur);
+        final_dur
+    }
+}
+
+#[inline]
+fn duration_to_ticks(dur: Duration) -> i64 {
+    (dur.as_nanos() / 100) as i64
+}
+
+#[inline]
+fn duration_to_audio_samples(dur: Duration) -> u64 {
+    ((dur.as_nanos() * u128::from(AUDIO_SAMPLE_RATE)) / 1_000_000_000) as u64
+}
+
+#[inline]
+fn audio_samples_to_ticks(samples: u64) -> i64 {
+    ((i128::from(samples) * 10_000_000i128) / i128::from(AUDIO_SAMPLE_RATE)) as i64
+}
 
 struct SharedState {
     paused: Arc<AtomicBool>,
     stop_requested: Arc<AtomicBool>,
     frames: AtomicU64,
+    audio_samples_sent: AtomicU64,
     audio_enabled: bool,
-    encoder: Arc<Mutex<Option<VideoEncoder>>>,
+    clock: Mutex<RecordingClock>,
+    encoder: Arc<Mutex<Option<TimedVideoEncoder>>>,
 }
 
 struct HandlerFlags {
@@ -42,7 +129,7 @@ struct HandlerFlags {
     height: u32,
     fps: u32,
     bitrate: u32,
-    codec: VideoSettingsSubType,
+    codec: VideoCodec,
     shared: Arc<SharedState>,
 }
 
@@ -56,28 +143,22 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
         let f = ctx.flags;
-        let video_settings = VideoSettingsBuilder::new(f.width, f.height)
-            .sub_type(f.codec)
-            .bitrate(f.bitrate)
-            .frame_rate(f.fps);
-
-        let audio_settings = if f.shared.audio_enabled {
-            AudioSettingsBuilder::new()
-                .sample_rate(AUDIO_SAMPLE_RATE)
-                .channel_count(AUDIO_CHANNELS)
-                .bit_per_sample(AUDIO_BITS_PER_SAMPLE)
-                .bitrate(192_000)
-                .disabled(false)
-        } else {
-            AudioSettingsBuilder::default().disabled(true)
-        };
-
-        let encoder = VideoEncoder::new(
-            video_settings,
-            audio_settings,
-            ContainerSettingsBuilder::default(),
+        let encoder = TimedVideoEncoder::new(
+            EncoderConfig {
+                width: f.width,
+                height: f.height,
+                fps: f.fps,
+                bitrate: f.bitrate,
+                codec: f.codec,
+                audio_enabled: f.shared.audio_enabled,
+                audio_sample_rate: AUDIO_SAMPLE_RATE,
+                audio_channels: AUDIO_CHANNELS,
+                audio_bits_per_sample: AUDIO_BITS_PER_SAMPLE,
+                audio_bitrate: 192_000,
+            },
             &f.output_path,
-        )?;
+        )
+        .map_err(std::io::Error::other)?;
 
         if let Ok(mut guard) = f.shared.encoder.lock() {
             *guard = Some(encoder);
@@ -100,10 +181,20 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
             return Ok(());
         }
 
+        // 先获取并释放时钟锁，再获取编码器锁，避免锁顺序反转
+        let pts_ticks = {
+            let Ok(mut clock) = self.shared.clock.lock() else {
+                return Ok(());
+            };
+            duration_to_ticks(clock.start_if_needed())
+        };
+
         if let Ok(mut guard) = self.shared.encoder.lock()
             && let Some(enc) = guard.as_mut()
+            && enc
+                .send_video_frame(frame, pts_ticks)
+                .map_err(std::io::Error::other)?
         {
-            enc.send_frame(frame)?;
             self.shared.frames.fetch_add(1, Ordering::Relaxed);
         }
 
@@ -118,13 +209,10 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
 struct ActiveSession {
     control: CaptureControl<WgcCaptureHandler, Box<dyn std::error::Error + Send + Sync>>,
     shared: Arc<SharedState>,
-    audio_pump_handle: Option<JoinHandle<()>>,
+    clock_pump_handle: Option<JoinHandle<()>>,
     output_path: String,
     width: u32,
     height: u32,
-    started_at: Instant,
-    paused_total: Duration,
-    pause_started_at: Option<Instant>,
 }
 
 pub struct NativeRecorder {
@@ -176,8 +264,8 @@ impl NativeRecorder {
 
         let fps = config.fps.clamp(15, 120);
         let codec = match config.codec.to_lowercase().as_str() {
-            "hevc" | "h265" => VideoSettingsSubType::HEVC,
-            _ => VideoSettingsSubType::H264,
+            "hevc" | "h265" => VideoCodec::Hevc,
+            _ => VideoCodec::H264,
         };
         let cursor_setting = if config.capture_cursor {
             CursorCaptureSettings::WithCursor
@@ -195,12 +283,18 @@ impl NativeRecorder {
             paused: Arc::clone(&paused_flag),
             stop_requested: Arc::clone(&stop_flag),
             frames: AtomicU64::new(0),
+            audio_samples_sent: AtomicU64::new(0),
             audio_enabled,
+            clock: Mutex::new(RecordingClock::new()),
             encoder: Arc::clone(&encoder_arc),
         });
 
-        let min_interval =
-            MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(1.0 / f64::from(fps)));
+        // 60fps 及以上使用 WGC Default 刷新率，避免 Custom(16.67ms) 与 60Hz 显示器 VSync 拍频导致帧率腰斩至 30fps
+        let min_interval = if fps >= 60 {
+            MinimumUpdateIntervalSettings::Default
+        } else {
+            MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(1.0 / f64::from(fps)))
+        };
 
         let (width, height, bitrate, control) = if let Some(win) = resolve_window(&config) {
             let raw_w = win.width().unwrap_or(1920).max(64) as u32;
@@ -267,50 +361,81 @@ impl NativeRecorder {
             (width, height, bitrate, ctrl)
         };
 
-        // 独立音频推送线程：与 WGC 画面刷新彻底解耦，确保画面完全静止时音频依然 100% 连续无断音
-        let audio_pump_handle = if let Some(mut mixer) = audio_mixer {
-            let enc_clone = Arc::clone(&encoder_arc);
-            let stop_clone = Arc::clone(&stop_flag);
-            let pause_clone = Arc::clone(&paused_flag);
-            Some(
-                thread::Builder::new()
-                    .name("audio-encoder-pump".to_string())
-                    .spawn(move || {
-                        while !stop_clone.load(Ordering::Relaxed) {
-                            thread::sleep(Duration::from_millis(20));
-                            if stop_clone.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            if pause_clone.load(Ordering::Relaxed) {
-                                let _ = mixer.drain_pcm();
+        // 统一媒体时钟泵线程：
+        // 1) 开启音频时，按有效录制时钟每 20ms 精确拉取/补静音 PCM，彻底解决静音期音频漂移
+        // 2) 画面长时间静止时，每 200ms 复用末帧 Surface 补发心跳帧，防止视频轨截断
+        let shared_pump = Arc::clone(&shared);
+        let clock_pump_handle = Some(
+            thread::Builder::new()
+                .name("media-clock-pump".to_string())
+                .spawn(move || {
+                    let mut mixer_opt = audio_mixer;
+                    while !shared_pump.stop_requested.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(20));
+                        if shared_pump.stop_requested.load(Ordering::Relaxed) {
+                            break;
+                        }
+
+                        let (started, effective) = {
+                            let Ok(clock) = shared_pump.clock.lock() else {
                                 continue;
+                            };
+                            (clock.is_started(), clock.effective_duration())
+                        };
+
+                        if !started || shared_pump.paused.load(Ordering::Relaxed) {
+                            if let Some(ref mixer) = mixer_opt {
+                                mixer.discard_all();
                             }
-                            let pcm = mixer.drain_pcm();
-                            if !pcm.is_empty()
-                                && let Ok(mut guard) = enc_clone.lock()
-                                && let Some(enc) = guard.as_mut()
-                            {
-                                let _ = enc.send_audio_buffer(&pcm, 0);
+                            continue;
+                        }
+
+                        // 1. 音频同步推送（静音自动补 0，严格对齐 effective 时钟）
+                        if let Some(ref mixer) = mixer_opt {
+                            let target_samples = duration_to_audio_samples(effective);
+                            let sent = shared_pump.audio_samples_sent.load(Ordering::Relaxed);
+                            if target_samples > sent {
+                                let needed = (target_samples - sent) as usize;
+                                let pcm = mixer.drain_exact_frames(needed);
+                                let audio_pts = audio_samples_to_ticks(sent);
+                                if let Ok(mut guard) = shared_pump.encoder.lock()
+                                    && let Some(enc) = guard.as_mut()
+                                    && enc.send_audio_pcm(pcm, audio_pts).is_ok()
+                                {
+                                    shared_pump
+                                        .audio_samples_sent
+                                        .store(sent + needed as u64, Ordering::Relaxed);
+                                }
                             }
                         }
+
+                        // 2. 视频静止画面心跳补帧
+                        let effective_ticks = duration_to_ticks(effective);
+                        if let Ok(mut guard) = shared_pump.encoder.lock()
+                            && let Some(enc) = guard.as_mut()
+                            && let Some(last_pts) = enc.last_video_pts_ticks()
+                            && effective_ticks.saturating_sub(last_pts)
+                                >= STATIC_FRAME_HEARTBEAT_TICKS
+                            && let Ok(true) = enc.send_last_frame(effective_ticks)
+                        {
+                            shared_pump.frames.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+
+                    if let Some(ref mut mixer) = mixer_opt {
                         mixer.stop();
-                    })
-                    .map_err(|e| format!("Failed to spawn audio pump thread: {e}"))?,
-            )
-        } else {
-            None
-        };
+                    }
+                })
+                .map_err(|e| format!("Failed to spawn media clock pump thread: {e}"))?,
+        );
 
         self.session = Some(ActiveSession {
             control,
             shared,
-            audio_pump_handle,
+            clock_pump_handle,
             output_path: config.output_path.clone(),
             width,
             height,
-            started_at: Instant::now(),
-            paused_total: Duration::ZERO,
-            pause_started_at: None,
         });
 
         Ok(RecorderEvent::Started {
@@ -327,8 +452,10 @@ impl NativeRecorder {
             .session
             .as_mut()
             .ok_or_else(|| "No active recording session".to_string())?;
-        if !session.shared.paused.swap(true, Ordering::Relaxed) {
-            session.pause_started_at = Some(Instant::now());
+        if !session.shared.paused.swap(true, Ordering::Relaxed)
+            && let Ok(mut clock) = session.shared.clock.lock()
+        {
+            clock.pause();
         }
         Ok(())
     }
@@ -339,9 +466,9 @@ impl NativeRecorder {
             .as_mut()
             .ok_or_else(|| "No active recording session".to_string())?;
         if session.shared.paused.swap(false, Ordering::Relaxed)
-            && let Some(start) = session.pause_started_at.take()
+            && let Ok(mut clock) = session.shared.clock.lock()
         {
-            session.paused_total += start.elapsed();
+            clock.resume();
         }
         Ok(())
     }
@@ -352,19 +479,16 @@ impl NativeRecorder {
             None => return Err("No active recording session".to_string()),
         };
 
-        if let Some(pause_start) = session.pause_started_at.take() {
-            session.paused_total += pause_start.elapsed();
-        }
-
-        // 1. 发出停止信号，先优雅汇合独立音频推送线程与 WGC 采集线程
+        // 1. 冻结有效录制时钟并通知所有生产者线程退出
+        let final_duration = session
+            .shared
+            .clock
+            .lock()
+            .map(|mut c| c.freeze_at_stop())
+            .unwrap_or(Duration::ZERO);
         session.shared.stop_requested.store(true, Ordering::Relaxed);
-        let duration_ms = session
-            .started_at
-            .elapsed()
-            .saturating_sub(session.paused_total)
-            .as_millis() as u64;
 
-        if let Some(handle) = session.audio_pump_handle.take() {
+        if let Some(handle) = session.clock_pump_handle.take() {
             let _ = handle.join();
         }
 
@@ -372,12 +496,31 @@ impl NativeRecorder {
             eprintln!("[RecorderWin] CaptureControl::stop warning: {e}");
         }
 
-        // 2. 所有生产者线程均已退出，安全取出编码器完成 MP4 flush 与写尾
+        // 2. 所有生产者线程已安全退出，补齐尾音与尾帧后完成 MP4 flush 与写尾
+        let final_ticks = duration_to_ticks(final_duration);
         if let Ok(mut guard) = session.shared.encoder.lock()
-            && let Some(enc) = guard.take()
-            && let Err(e) = enc.finish()
+            && let Some(mut enc) = guard.take()
         {
-            return Err(format!("Failed to finalize MP4 encoder: {e}"));
+            if session.shared.audio_enabled {
+                let target_samples = duration_to_audio_samples(final_duration);
+                let sent = session.shared.audio_samples_sent.load(Ordering::Relaxed);
+                if target_samples > sent {
+                    let needed = (target_samples - sent) as usize;
+                    let silence = vec![0u8; needed.saturating_mul(AUDIO_BLOCK_ALIGN)];
+                    let _ = enc.send_audio_pcm(silence, audio_samples_to_ticks(sent));
+                }
+            }
+
+            if let Some(last_pts) = enc.last_video_pts_ticks()
+                && final_ticks > last_pts + 10_000
+                && let Ok(true) = enc.send_last_frame(final_ticks)
+            {
+                session.shared.frames.fetch_add(1, Ordering::Relaxed);
+            }
+
+            if let Err(e) = enc.finish() {
+                return Err(format!("Failed to finalize MP4 encoder: {e}"));
+            }
         }
 
         let frames = session.shared.frames.load(Ordering::Relaxed);
@@ -386,7 +529,7 @@ impl NativeRecorder {
             output_path: session.output_path,
             width: session.width,
             height: session.height,
-            duration_ms,
+            duration_ms: final_duration.as_millis() as u64,
             frames,
         })
     }

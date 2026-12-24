@@ -240,6 +240,12 @@ export class VideoExporter {
 
       const finishExport = async () => {
         try {
+          if (processedFrames === 0) {
+            await this.muxer?.abort();
+            reject(new Error('未能从源视频提取到有效视频帧，请重试或检查源文件'));
+            return;
+          }
+
           if (!muxerInitialized) {
             await ensureMuxerReady(passthroughAudioChunks.length > 0);
           }
