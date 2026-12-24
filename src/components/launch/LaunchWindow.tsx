@@ -12,7 +12,7 @@ import { FaRegStopCircle } from "react-icons/fa";
 import { MdMonitor } from "react-icons/md";
 import { RxDragHandleDots2 } from "react-icons/rx";
 import { FaFolderMinus } from "react-icons/fa6";
-import { FiMinus, FiX } from "react-icons/fi";
+import { FiMinus, FiX, FiChevronDown } from "react-icons/fi";
 import { HiMiniSpeakerWave, HiMiniSpeakerXMark, HiMiniMicrophone } from "react-icons/hi2";
 import { ContentClamp } from "../ui/content-clamp";
 
@@ -246,12 +246,32 @@ export function LaunchWindow() {
         <Button
           variant="link"
           size="sm"
-          className={`gap-1 text-white bg-transparent hover:bg-transparent px-0 flex-1 text-left text-xs ${styles.electronNoDrag}`}
+          className={`gap-1.5 flex-1 text-left text-xs whitespace-nowrap transition-all hover:no-underline ${styles.electronNoDrag} ${
+            !hasSelectedSource && !recording
+              ? "h-7 px-2 mx-1 rounded-lg bg-[#34B27B]/15 hover:bg-[#34B27B]/25 ring-1 ring-[#34B27B]/45 text-[#4EE09E]"
+              : "px-0 text-white bg-transparent hover:bg-transparent"
+          }`}
           onClick={openSourceSelector}
           disabled={recording}
+          title={selectedSource || t('recording.selectSource')}
         >
-          <MdMonitor size={14} className="text-white" />
-          <ContentClamp truncateLength={6}>{selectedSource || t('common.screen')}</ContentClamp>
+          <span className="relative inline-flex items-center justify-center shrink-0">
+            <MdMonitor size={14} className={!hasSelectedSource && !recording ? "text-[#34B27B]" : "text-white"} />
+            {!hasSelectedSource && !recording && (
+              <span className="absolute -top-0.5 -right-0.5 flex h-1.5 w-1.5">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#34B27B] opacity-75" />
+                <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-[#34B27B]" />
+              </span>
+            )}
+          </span>
+          {hasSelectedSource && selectedSource ? (
+            <ContentClamp truncateLength={6}>{selectedSource}</ContentClamp>
+          ) : (
+            <>
+              <span className="font-medium">{t('common.selectScreen')}</span>
+              <FiChevronDown size={12} className="text-[#34B27B]/80 shrink-0" />
+            </>
+          )}
         </Button>
 
         <div className="w-px h-6 bg-white/30" />

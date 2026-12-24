@@ -158,13 +158,16 @@ export function createEditorWindow(): BrowserWindowType {
 export function createSourceSelectorWindow(): BrowserWindowType {
   const { width, height } = screen.getPrimaryDisplay().workAreaSize
 
+  const windowWidth = 620
+  const windowHeight = 520
+
   const win = new BrowserWindow({
-    width: 620,
-    height: 420,
-    minHeight: 350,
-    maxHeight: 500,
-    x: Math.round((width - 620) / 2),
-    y: Math.round((height - 420) / 2),
+    width: windowWidth,
+    height: windowHeight,
+    minHeight: 460,
+    maxHeight: 600,
+    x: Math.round((width - windowWidth) / 2),
+    y: Math.round((height - windowHeight) / 2),
     frame: false,
     resizable: false,
     alwaysOnTop: true,

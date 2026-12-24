@@ -4,8 +4,6 @@
   <img src="openscreen.png" alt="OpenScreen Logo" width="64" />
 </p>
 
-# <p align="center">`OpenScreenPLUS `</p>
-
 <p align="center"><strong>免费开源的屏幕录制和视频编辑工具，Screen Studio 的开源替代品</strong></p>
 
 <p align="center">
@@ -31,8 +29,6 @@
 ---
 
 ![](all.jpg)
-
-
 
 ## ✨ 国际化功能
 
@@ -97,9 +93,6 @@
   <img src="preview4.jpg" alt="OpenScreen App Preview 4" style="height: 640px; margin-right: 12px;" />
   </p>
 
-![](export.gif)
----
-
 ## 🚀 快速开始
 
 ### 1. 录制视频
@@ -107,7 +100,7 @@
 1. 启动应用后，点击"屏幕"选择录制源（整个屏幕或特定窗口）
 2. 点击"全部"选择音频模式：
    - **静音** - 不录制任何音频
-   - **系统** - 只录制系统声音</p>
+   - **系统** - 只录制系统声音
    - **麦克** - 只录制麦克风
    - **全部** - 同时录制系统声音和麦克风
 3. 点击"录制"开始录制
@@ -123,9 +116,7 @@
 ### 3. 导出视频
 
 1. 点击"导出"按钮
-
 2. 选择导出质量和方法
-
 3. 等待导出完成
 
    默认按原始时间的两倍速导出，速度再高会产生丢帧
@@ -196,15 +187,10 @@ chmod +x Openscreen-Linux-*.AppImage
 ## 🏗️ 技术栈
 
 - **框架**: Electron + React + TypeScript
-
 - **构建工具**: Vite
-
 - **图形渲染**: PixiJS
-
 - **时间轴**: dnd-timeline
-
 - **国际化**: i18next
-
 
 ---
 

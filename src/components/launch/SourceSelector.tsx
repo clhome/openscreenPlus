@@ -137,10 +137,10 @@ export function SourceSelector() {
   }
 
   return (
-    <div className={`min-h-screen flex flex-col items-center justify-center ${styles.glassContainer}`}>
-      <div className="flex-1 flex flex-col w-full max-w-xl" style={{ padding: 0 }}>
-        <Tabs defaultValue="screens">
-          <div className="flex items-center justify-between mb-3">
+    <div className={`h-screen flex flex-col items-center overflow-hidden ${styles.glassContainer}`}>
+      <div className="flex-1 flex flex-col min-h-0 w-full max-w-xl px-4 pt-3 pb-2">
+        <Tabs defaultValue="screens" className="flex-1 flex flex-col min-h-0">
+          <div className="flex items-center justify-between mb-3 shrink-0">
             <TabsList className="grid grid-cols-2 flex-1 bg-zinc-900/40 rounded-full">
               <TabsTrigger value="screens" className="data-[state=active]:bg-[#34B27B] data-[state=active]:text-white text-zinc-200 rounded-full text-xs py-1">
                 {t('common.screens')} ({screenSources.length})
@@ -163,48 +163,45 @@ export function SourceSelector() {
             </Button>
           </div>
           
-          <div className="h-60 flex flex-col justify-stretch">
-            <TabsContent value="screens" className="h-full">
+          <div className="flex-1 min-h-0 flex flex-col">
+            <TabsContent value="screens" className="mt-0 flex-1 min-h-0 data-[state=inactive]:hidden">
               {screenSources.length === 0 ? (
                 <div className="h-full flex items-center justify-center text-zinc-400 text-xs">
                   {t('recording.no_screens', '未检测到屏幕')}
                 </div>
               ) : (
-                <div className="grid grid-cols-2 gap-2 h-full overflow-y-auto pr-1 relative">
+                <div className={`grid grid-cols-2 gap-3 h-full overflow-y-auto content-start p-1 relative ${styles.scrollArea}`}>
                   {screenSources.map(source => (
                     <Card
                       key={source.id}
-                      className={`${styles.sourceCard} ${selectedSource?.id === source.id ? styles.selected : ''} cursor-pointer h-fit p-2 scale-95`}
-                      style={{ margin: 8, width: '90%', maxWidth: 220 }}
+                      className={`${styles.sourceCard} ${selectedSource?.id === source.id ? styles.selected : ''} cursor-pointer h-fit w-full max-w-[240px] mx-auto p-2`}
                       onClick={() => handleSourceSelect(source)}
                     >
-                      <div className="p-1">
-                        <div className="relative mb-1">
-                          <img
-                            src={source.thumbnail || ''}
-                            alt={source.name}
-                            className="w-full aspect-video object-cover rounded border border-zinc-800"
-                            onError={(e) => {
-                              (e.target as HTMLImageElement).src = '';
-                              (e.target as HTMLImageElement).style.background = '#27272a';
-                            }}
-                          />
-                          {selectedSource?.id === source.id && (
-                            <div className="absolute -top-1 -right-1">
-                              <div className="w-4 h-4 bg-[#34B27B] rounded-full flex items-center justify-center shadow-md">
-                                <MdCheck className={styles.icon} />
-                              </div>
+                      <div className="relative mb-1.5">
+                        <img
+                          src={source.thumbnail || ''}
+                          alt={source.name}
+                          className="w-full aspect-video object-cover rounded border border-zinc-800"
+                          onError={(e) => {
+                            (e.target as HTMLImageElement).src = '';
+                            (e.target as HTMLImageElement).style.background = '#27272a';
+                          }}
+                        />
+                        {selectedSource?.id === source.id && (
+                          <div className="absolute -top-1 -right-1">
+                            <div className="w-4 h-4 bg-[#34B27B] rounded-full flex items-center justify-center shadow-md">
+                              <MdCheck className={styles.icon} />
                             </div>
-                          )}
-                        </div>
-                        <div className={styles.name + " truncate"} title={source.name}>{source.name}</div>
+                          </div>
+                        )}
                       </div>
+                      <div className={styles.name + " truncate"} title={source.name}>{source.name}</div>
                     </Card>
                   ))}
                 </div>
               )}
             </TabsContent>
-            <TabsContent value="windows" className="h-full">
+            <TabsContent value="windows" className="mt-0 flex-1 min-h-0 data-[state=inactive]:hidden">
               {windowSources.length === 0 ? (
                 <div className="h-full flex items-center justify-center text-zinc-400 text-xs flex-col gap-2">
                   <span>{t('recording.no_windows', '未检测到窗口')}</span>
@@ -220,46 +217,43 @@ export function SourceSelector() {
                   </Button>
                 </div>
               ) : (
-                <div className="grid grid-cols-2 gap-2 h-full overflow-y-auto pr-1 relative">
+                <div className={`grid grid-cols-2 gap-3 h-full overflow-y-auto content-start p-1 relative ${styles.scrollArea}`}>
                   {windowSources.map(source => (
                     <Card
                       key={source.id}
-                      className={`${styles.sourceCard} ${selectedSource?.id === source.id ? styles.selected : ''} cursor-pointer h-fit p-2 scale-95`}
-                      style={{ margin: 8, width: '90%', maxWidth: 220 }}
+                      className={`${styles.sourceCard} ${selectedSource?.id === source.id ? styles.selected : ''} cursor-pointer h-fit w-full max-w-[240px] mx-auto p-2`}
                       onClick={() => handleSourceSelect(source)}
                     >
-                      <div className="p-1">
-                        <div className="relative mb-1">
+                      <div className="relative mb-1.5">
+                        <img
+                          src={source.thumbnail || ''}
+                          alt={source.name}
+                          className="w-full aspect-video object-cover rounded border border-gray-700"
+                          onError={(e) => {
+                            (e.target as HTMLImageElement).src = '';
+                            (e.target as HTMLImageElement).style.background = '#27272a';
+                          }}
+                        />
+                        {selectedSource?.id === source.id && (
+                          <div className="absolute -top-1 -right-1">
+                            <div className="w-4 h-4 bg-[#34B27B] rounded-full flex items-center justify-center shadow-md">
+                              <MdCheck className={styles.icon} />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1">
+                        {source.appIcon && (
                           <img
-                            src={source.thumbnail || ''}
-                            alt={source.name}
-                            className="w-full aspect-video object-cover rounded border border-gray-700"
+                            src={source.appIcon}
+                            alt="App icon"
+                            className={styles.icon + " flex-shrink-0"}
                             onError={(e) => {
-                              (e.target as HTMLImageElement).src = '';
-                              (e.target as HTMLImageElement).style.background = '#27272a';
+                              (e.target as HTMLImageElement).style.display = 'none';
                             }}
                           />
-                          {selectedSource?.id === source.id && (
-                            <div className="absolute -top-1 -right-1">
-                              <div className="w-4 h-4 bg-[#34B27B] rounded-full flex items-center justify-center shadow-md">
-                                <MdCheck className={styles.icon} />
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-1">
-                          {source.appIcon && (
-                            <img
-                              src={source.appIcon}
-                              alt="App icon"
-                              className={styles.icon + " flex-shrink-0"}
-                              onError={(e) => {
-                                (e.target as HTMLImageElement).style.display = 'none';
-                              }}
-                            />
-                          )}
-                          <div className={styles.name + " truncate"} title={source.name}>{source.name}</div>
-                        </div>
+                        )}
+                        <div className={styles.name + " truncate"} title={source.name}>{source.name}</div>
                       </div>
                     </Card>
                   ))}
@@ -269,7 +263,7 @@ export function SourceSelector() {
           </div>
         </Tabs>
       </div>
-      <div className="border-t border-zinc-800 p-2 w-full max-w-xl">
+      <div className="border-t border-zinc-800 p-2.5 w-full max-w-xl shrink-0">
         <div className="flex justify-center gap-2">
           <Button variant="outline" onClick={() => window.close()} className="px-4 py-1 text-xs bg-zinc-800 border-zinc-700 text-zinc-200 hover:bg-zinc-700">{t('common.cancel')}</Button>
           <Button onClick={handleShare} disabled={!selectedSource} className="px-4 py-1 text-xs bg-[#34B27B] text-white hover:bg-[#34B27B]/80 disabled:opacity-50 disabled:bg-zinc-700">{t('common.share')}</Button>

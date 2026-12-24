@@ -15,7 +15,9 @@
     "share": "Share",
     "copy": "Copy",
     "paste": "Paste",
-    "cut": "Cut"
+    "cut": "Cut",
+    "screen": "Screen",
+    "selectScreen": "Select Screen"
   },
   "recording": {
     "record": "Record",
