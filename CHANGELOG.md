@@ -1,8 +1,76 @@
-# openscreenplus Change Log
+# Changelog / 更新日志
 
-## 1.0.3
+本文档记录 **OpenScreenPlus** 的主要版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
-1. 中英文自动识别 (Automatic Language Detection: Chinese/English)
-2. 录制音频并可以选择 (Audio Recording with Source Selection)
-3. 修复预览和导出不一致的bug (Fixed Discrepancy Between Preview and Export)
-4. 录制倒计时3秒 (3-Second Countdown Before Recording)
+---
+
+## [1.0.6]
+
+### 新增 (Added)
+
+- **自定义保存路径**：在应用设置中新增默认保存路径选择功能，便于管理录制与导出文件。
+- **未选源高亮引导**：悬浮工具栏在未选择录制屏幕/窗口时，以主题色胶囊、脉冲圆点与「选择屏幕」动作文案引导用户点击。
+
+### 优化 (Changed)
+
+- **屏幕选择窗口布局**：调大源选择弹窗高度并改为弹性铺满布局，支持完整展示 4 个屏幕（2×2）且不出现上下滚动条，同时美化暗色细滚动条。
+- **导出加速**：进一步优化视频导出流程，提升导出渲染速度。
+- **时间轴插入体验**：优化时间轴元素的默认插入位置逻辑，编辑操作更顺手。
+- **设置面板优化**：改进设置页面交互与配置项体验。
+
+### 修复 (Fixed)
+
+- 修复录制过程中的若干异常问题，提升录制稳定性。
+- 修复导出过程中的部分异常与兼容性问题。
+- 修复缩放/放大框体实际长度显示与计算不准确的问题。
+
+---
+
+## [1.0.5] - 2026-12-23
+
+### 新增 (Added)
+
+- 新增自动打包与发布脚本（`release.mjs`），简化多平台版本构建与发布流程。
+
+### 修复 (Fixed)
+
+- 修复构建与编译相关问题。
+
+---
+
+## [1.0.4] - 2026-12-23
+
+### 优化 (Changed)
+
+- **底层录屏升级**：引入 Rust 原生高清硬件加速录屏引擎（`native/recorder`），显著提升录制清晰度与整体稳定性。
+- **导出性能与画质优化**：优化导出速度并改进帧同步机制，减少导出丢帧现象。
+
+### 修复 (Fixed)
+
+- 修复多项录制与导出稳定性问题。
+
+---
+
+## [1.0.3] - 2026-02-11
+
+### 新增 (Added)
+
+- **中英文自动识别**：根据系统语言自动切换中文/英文界面（Automatic Language Detection: Chinese/English）。
+- **多模式音频录制**：支持自由选择静音、系统声音、麦克风或混合录制（Audio Recording with Source Selection）。
+- **录前 3 秒倒计时**：开始录制前增加 3 秒倒计时提示（3-Second Countdown Before Recording）。
+
+### 修复 (Fixed)
+
+- 修复编辑器预览效果与最终导出视频不一致的问题（Fixed Discrepancy Between Preview and Export）。
+
+---
+
+## [1.0.2] - 2026-02-09
+
+### 优化 (Changed)
+
+- 开始录制后保持录制控制窗体可见，方便随时查看状态与暂停/停止。
+
+### 修复 (Fixed)
+
+- 修复打包后遗漏内置背景图片资源的问题。

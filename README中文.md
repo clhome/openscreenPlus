@@ -1,17 +1,19 @@
-@ -1,219 +0,0 @@
-
 <p align="center">
-  <img src="openscreen.png" alt="OpenScreen Logo" width="64" />
+  <img src="openscreen.png" alt="OpenScreenPlus Logo" width="72" />
 </p>
 
-<p align="center"><strong>免费开源的屏幕录制和视频编辑工具，Screen Studio 的开源替代品</strong></p>
+<h1 align="center">OpenScreenPlus</h1>
 
 <p align="center">
-  [<a href="./README中文.md">中文</a>] | [<a href="./README.md">English</a>]
+  <strong>免费开源的屏幕录制与视频编辑工具，Screen Studio 的开源替代品</strong>
 </p>
 
 <p align="center">
-  🌟 本项目基于 <a href="https://github.com/siddharthvaddem/openscreen">siddharthvaddem/openscreen</a> 和<a href="https://github.com/yzz05220-rgb/openscreen-chinese">yzz05220-rgb/openscreen-chinese</a>进行二开
+  <a href="./README中文.md">中文</a> · <a href="./README.md">English</a> · <a href="./CHANGELOG.md">更新日志</a>
+</p>
+
+<p align="center">
+  🌟 本项目基于 <a href="https://github.com/siddharthvaddem/openscreen">siddharthvaddem/openscreen</a> 与 <a href="https://github.com/yzz05220-rgb/openscreen-chinese">yzz05220-rgb/openscreen-chinese</a> 进行二次开发与深度增强
 </p>
 
 <p align="center">
@@ -28,29 +30,16 @@
 
 ---
 
-![](all.jpg)
+<p align="center">
+  <img src="all.jpg" alt="OpenScreenPlus 主界面预览" />
+</p>
 
-## ✨ 国际化功能
+## ✨ 项目亮点
 
-自动根据本机语言匹配中英文
-
----
-
-## 📥 下载安装
-
-从 [Releases](https://github.com/yzz05220-rgb/openscreen-chinese/releases) 页面下载最新版本的安装包。
-
-### Windows
-
-下载 `OpenScreenPlus-x.x.x-Setup.exe`，双击安装即可。
-
-### macOS
-
-下载 `.dmg` 文件，拖拽到应用程序文件夹。
-
-### Linux
-
-下载 `.AppImage` 文件，添加执行权限后运行。
+- **原生硬件加速录屏**：集成 Rust 原生录屏引擎（Windows 基于 `windows-capture` + `WASAPI` + Direct3D11），画质更清晰、帧率更稳定。
+- **开箱即用的中英双语**：自动识别系统语言并匹配中文 / 英文界面，无需手动切换。
+- **高颜值成片效果**：内置精美壁纸、渐变背景、圆角阴影、运动模糊与智能缩放，一键导出媲美专业演示的视频。
+- **更快的导出体验**：支持硬件加速与高倍速防丢帧导出，预览与成片效果高度一致。
 
 ---
 
@@ -58,151 +47,165 @@
 
 ### 📹 录制功能
 
-- ✅ 录制整个屏幕或特定应用窗口
-- ✅ 多种音频录制模式（静音/系统/麦克/全部）
-- ✅ 自动检测音频设备
-- ✅ 录制中随时可以暂停
-- ✅ 录制前有3秒倒计时，更加从容
+- ✅ 支持录制整个屏幕或指定应用窗口，支持多屏直观预览与实时刷新
+- ✅ 灵活的音频录制模式：**静音 / 仅系统声音 / 仅麦克风 / 系统+麦克风**
+- ✅ 自动检测音频设备，录制时实时显示麦克风音量指示
+- ✅ 支持 3 秒录前倒计时与录制过程中随时暂停/继续
+- ✅ 支持自定义文件保存路径与应用偏好设置
 
 ### 🎬 编辑功能
 
-- ✅ 添加手动缩放（可自定义缩放深度）
-- ✅ 自定义缩放的持续时间和位置
-- ✅ 裁剪视频录制以隐藏部分内容
-- ✅ 修剪视频片段
+- ✅ 时间轴精细化编辑：支持手动添加缩放片段，自由调节缩放深度、时长与焦点位置
+- ✅ 基于鼠标轨迹的智能缩放建议，快速突出演示重点
+- ✅ 支持视频画面裁剪、片段修剪与精准插入位置控制
+- ✅ 支持添加多样化标注（文字、箭头、图片）
 
 ### 🎨 视觉效果
 
-- ✅ 选择壁纸、纯色、渐变或自定义图片作为背景
-- ✅ 运动模糊效果，使平移和缩放更流畅
-- ✅ 添加注释（文字、箭头、图片）
-- ✅ 自定义圆角、阴影、边距
+- ✅ 丰富的画布背景：内置壁纸、纯色、渐变或自定义本地图片
+- ✅ 平滑的运动模糊效果，让镜头平移与缩放更自然流畅
+- ✅ 可自由调节视频圆角、阴影强度与画布边距
 
 ### 📤 导出功能
 
-- ✅ 导出不同宽高比和分辨率
-- ✅ 多种质量选项
-- ✅ 浏览器渲染或 FFmpeg 快速导出
+- ✅ 支持多种画幅宽高比、分辨率与画质档位
+- ✅ 支持高速渲染导出与 FFmpeg 加速，兼顾速度与不丢帧
+
+---
+
+## 🖼️ 界面预览
 
 <p align="center">
-  <img src="preview.jpg" alt="OpenScreen App Preview" style="height: 320px; margin-right: 12px;" />
-  <img src="preview2.jpg" alt="OpenScreen App Preview 2" style="height: 320px; margin-right: 12px;" />
+  <img src="preview.jpg" alt="编辑器界面预览" height="300" />
+  <img src="preview2.jpg" alt="录制控制预览" height="300" />
 </p>
 <p align="center">
-  <img src="preview3.jpg" alt="OpenScreen App Preview 3" style="height: 320px; margin-right: 12px;" />
-  <img src="preview4.jpg" alt="OpenScreen App Preview 4" style="height: 640px; margin-right: 12px;" />
-  </p>
+  <img src="preview3.jpg" alt="样式与视觉设置预览" height="300" />
+  <img src="preview4.jpg" alt="导出配置预览" height="300" />
+</p>
+<p align="center">
+  <img src="export.gif" alt="导出效果演示" />
+</p>
+
+---
+
+## 📥 下载安装
+
+前往 [Releases](https://github.com/clhome/openscreenPlus/releases) 页面下载对应平台的最新版本安装包：
+
+| 平台 | 安装方式 |
+| :--- | :--- |
+| **Windows** | 下载 `OpenScreenPlus-x.x.x-Setup.exe`，双击运行安装向导即可 |
+| **macOS** | 下载 `.dmg` 安装包，将应用拖入 `Applications`（应用程序）文件夹 |
+| **Linux** | 下载 `.AppImage` 文件，赋予可执行权限后直接运行 |
+
+---
 
 ## 🚀 快速开始
 
 ### 1. 录制视频
 
-1. 启动应用后，点击"屏幕"选择录制源（整个屏幕或特定窗口）
-2. 点击"全部"选择音频模式：
-   - **静音** - 不录制任何音频
-   - **系统** - 只录制系统声音
-   - **麦克** - 只录制麦克风
-   - **全部** - 同时录制系统声音和麦克风
-3. 点击"录制"开始录制
-4. 录制完成后点击"停止"
+1. 启动应用后，点击悬浮工具栏中的 **选择屏幕**，选择要录制的屏幕或应用窗口。
+2. 点击音频按钮选择录制模式：
+   - **静音**：不录制任何声音
+   - **系统**：仅录制电脑系统声音
+   - **麦克**：仅录制麦克风声音
+   - **全部**：同时录制系统声音与麦克风
+3. 点击 **录制**，3 秒倒计时后自动开始录制；录制中可随时暂停或停止。
 
 ### 2. 编辑视频
 
-1. 在编辑器中，使用时间轴添加缩放、裁剪、注释
-2. 使用 AI 智能缩放功能自动生成缩放建议
-3. 调整背景、运动模糊等视觉效果
-4. 预览效果
+1. 录制完成后自动进入编辑器（也可点击 **打开** 导入已有视频）。
+2. 在时间轴上添加缩放、修剪片段或插入标注，并可开启智能缩放辅助定位。
+3. 在右侧面板调整背景壁纸、圆角、阴影、边距与运动模糊效果，实时预览。
 
 ### 3. 导出视频
 
-1. 点击"导出"按钮
-2. 选择导出质量和方法
-3. 等待导出完成
-
-   默认按原始时间的两倍速导出，速度再高会产生丢帧
+1. 点击 **导出** 按钮，选择目标分辨率、宽高比与画质。
+2. 等待渲染完成即可保存至指定目录。
+   > 默认采用 2 倍速播放渲染以加快导出速度（过高倍速可能导致丢帧）。
 
 ---
 
 ## 🛠️ 从源码构建
 
+### 环境要求
+
+- **Node.js** 18+ & npm
+- **Rust / Cargo**（用于编译 `native/recorder` 原生录屏模块，需支持 Rust 2024 edition）
+
+### 构建步骤
+
 ```bash
-# 克隆仓库
+# 1. 克隆仓库
 git clone https://github.com/clhome/openscreenPlus.git
 cd openscreenPlus
 
-
-# 安装依赖
+# 2. 安装前端依赖（如国内下载慢，可先切换镜像源）
+# npm config set registry https://registry.npmmirror.com
 npm install
-#安装失败可时设置镜像后再安装
-npm config set registry https://registry.npmmirror.com
 
-# 开发模式运行
+# 3. 启动开发模式
 npm run dev
 
-# 打包 Windows 版本
-npm run build:win
-
-# 打包 macOS 版本
-npm run build:mac
-
-# 打包 Linux 版本
-npm run build:linux
-
-# 导出速度修改 默认2倍速导出
-openscreenPlus\src\lib\exporter\videoExporter.ts
-video.playbackRate = 2.0;
+# 4. 打包各平台安装包（会自动先构建 Rust 原生录屏组件）
+npm run build:win    # Windows
+npm run build:mac    # macOS
+npm run build:linux  # Linux
 ```
+
+> **提示**：如需调整导出渲染倍速，可修改 `src/lib/exporter/videoExporter.ts` 中的 `video.playbackRate = 2.0;`。
 
 ---
 
 ## 🔧 平台特定说明
 
+### Windows
+
+首次运行时若 Windows Defender 弹出「Windows 已保护你的电脑」，点击 **更多信息 → 仍要运行** 即可。
+
 ### macOS
 
-如果遇到 macOS Gatekeeper 阻止应用运行（因为没有开发者证书），可以在终端运行以下命令：
+因未附带 Apple 开发者签名证书，如遇 Gatekeeper 拦截，请在终端执行：
 
 ```bash
-xattr -rd com.apple.quarantine /Applications/Openscreen.app
+xattr -rd com.apple.quarantine /Applications/OpenScreenPlus.app
 ```
 
-然后前往 **系统偏好设置 > 安全性与隐私**，授予"屏幕录制"和"辅助功能"权限。
+随后前往 **系统设置 > 隐私与安全性**，授予「屏幕录制」与「辅助功能」权限。
 
 ### Linux
 
-从 Releases 页面下载 `.AppImage` 文件，然后：
+为下载的 `.AppImage` 添加执行权限并启动：
 
 ```bash
-chmod +x Openscreen-Linux-*.AppImage
-./Openscreen-Linux-*.AppImage
+chmod +x OpenScreenPlus-*.AppImage
+./OpenScreenPlus-*.AppImage
 ```
 
-根据桌面环境，可能需要授予屏幕录制权限。
-
-### Windows
-
-首次运行时，Windows Defender 可能会提示"Windows 已保护你的电脑"，点击"更多信息"然后"仍要运行"即可。
+部分桌面环境需额外授予屏幕录制权限。
 
 ---
 
 ## 🏗️ 技术栈
 
-- **框架**: Electron + React + TypeScript
-- **构建工具**: Vite
-- **图形渲染**: PixiJS
-- **时间轴**: dnd-timeline
-- **国际化**: i18next
+- **桌面端与前端**：Electron + React + TypeScript + Vite + Tailwind CSS
+- **原生录屏引擎**：Rust (`windows-capture`, `wasapi`, Direct3D11)
+- **视频渲染与处理**：PixiJS + FFmpeg
+- **时间轴交互**：dnd-timeline
+- **国际化**：i18next
 
 ---
 
 ## 🙏 致谢
 
-本项目基于 [OpenScreen](https://github.com/siddharthvaddem/openscreen) 和[openscreen-chinese](https://github.com/yzz05220-rgb/openscreen-chinese)开发，感谢原作者 [@siddharthvaddem](https://github.com/siddharthvaddem)和[yzz05220-rgb](https://github.com/yzz05220-rgb) 的开源贡献！
+本项目基于 [OpenScreen](https://github.com/siddharthvaddem/openscreen) 与 [openscreen-chinese](https://github.com/yzz05220-rgb/openscreen-chinese) 开发，诚挚感谢原作者 [@siddharthvaddem](https://github.com/siddharthvaddem) 和 [@yzz05220-rgb](https://github.com/yzz05220-rgb) 的开源贡献！
 
 ---
 
 ## 📝 许可证
 
-本项目采用 [MIT License](./LICENSE) 开源许可证。
+本项目遵循 [MIT License](./LICENSE) 开源协议。
 
 ---
 
