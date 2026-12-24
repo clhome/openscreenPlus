@@ -4,7 +4,7 @@ import { getAssetPath } from "@/lib/assetPath";
 import { Application, Container, Sprite, Graphics, BlurFilter, Texture, VideoSource } from 'pixi.js';
 import { ZOOM_DEPTH_SCALES, type ZoomRegion, type ZoomFocus, type ZoomDepth, type TrimRegion, type AnnotationRegion, type ZoomMode } from "./types";
 import { type MouseData, getMousePositionAtTime } from "@/lib/mouseTracker";
-import { DEFAULT_FOCUS, SMOOTHING_FACTOR, MIN_DELTA } from "./videoPlayback/constants";
+import { DEFAULT_FOCUS } from "./videoPlayback/constants";
 import { clamp01 } from "./videoPlayback/mathUtils";
 import { findDominantRegion } from "./videoPlayback/zoomRegionUtils";
 import { clampFocusToStage as clampFocusToStageUtil } from "./videoPlayback/focusUtils";
@@ -720,30 +720,17 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(({
       const prevFocusX = state.focusX;
       const prevFocusY = state.focusY;
 
-      const scaleDelta = targetScaleFactor - state.scale;
-      const focusXDelta = targetFocus.cx - state.focusX;
-      const focusYDelta = targetFocus.cy - state.focusY;
+      // 缩放曲线已由 computeRegionStrength(smoothStep) 严格限制在 [startMs, endMs] 内完成淡入与淡出，
+      // 直接跟随目标值，避免指数拖尾导致框体结束后仍在恢复
+      const nextScale = targetScaleFactor;
+      let nextFocusX = targetFocus.cx;
+      let nextFocusY = targetFocus.cy;
 
-      let nextScale = prevScale;
-      let nextFocusX = prevFocusX;
-      let nextFocusY = prevFocusY;
-
-      if (Math.abs(scaleDelta) > MIN_DELTA) {
-        nextScale = prevScale + scaleDelta * SMOOTHING_FACTOR;
-      } else {
-        nextScale = targetScaleFactor;
-      }
-
-      if (Math.abs(focusXDelta) > MIN_DELTA) {
-        nextFocusX = prevFocusX + focusXDelta * SMOOTHING_FACTOR;
-      } else {
-        nextFocusX = targetFocus.cx;
-      }
-
-      if (Math.abs(focusYDelta) > MIN_DELTA) {
-        nextFocusY = prevFocusY + focusYDelta * SMOOTHING_FACTOR;
-      } else {
-        nextFocusY = targetFocus.cy;
+      // 仅在框体激活且为跟随鼠标模式时，对焦点移动做轻量平滑
+      if (region && strength > 0 && !shouldShowUnzoomedView && zoomModeRef.current === 'followMouse') {
+        const followSmoothing = 0.25;
+        nextFocusX = prevFocusX + (targetFocus.cx - prevFocusX) * followSmoothing;
+        nextFocusY = prevFocusY + (targetFocus.cy - prevFocusY) * followSmoothing;
       }
 
       state.scale = nextScale;

@@ -1,7 +1,7 @@
 import type { ZoomRegion, CropRegion, AnnotationRegion, ZoomDepth } from '@/components/video-editor/types';
 import { ZOOM_DEPTH_SCALES } from '@/components/video-editor/types';
 import { findDominantRegion } from '@/components/video-editor/videoPlayback/zoomRegionUtils';
-import { DEFAULT_FOCUS, SMOOTHING_FACTOR, MIN_DELTA } from '@/components/video-editor/videoPlayback/constants';
+import { DEFAULT_FOCUS } from '@/components/video-editor/videoPlayback/constants';
 import { clampFocusToStage as clampFocusToStageUtil } from '@/components/video-editor/videoPlayback/focusUtils';
 import { renderAnnotations } from './annotationRenderer';
 
@@ -663,13 +663,9 @@ export class FrameRenderer {
     }
 
     const state = this.animationState;
-    const scaleDelta = targetScaleFactor - state.scale;
-    const focusXDelta = targetFocus.cx - state.focusX;
-    const focusYDelta = targetFocus.cy - state.focusY;
-
-    state.scale = Math.abs(scaleDelta) > MIN_DELTA ? state.scale + scaleDelta * SMOOTHING_FACTOR : targetScaleFactor;
-    state.focusX = Math.abs(focusXDelta) > MIN_DELTA ? state.focusX + focusXDelta * SMOOTHING_FACTOR : targetFocus.cx;
-    state.focusY = Math.abs(focusYDelta) > MIN_DELTA ? state.focusY + focusYDelta * SMOOTHING_FACTOR : targetFocus.cy;
+    state.scale = targetScaleFactor;
+    state.focusX = targetFocus.cx;
+    state.focusY = targetFocus.cy;
   }
 
   getCanvas(): HTMLCanvasElement {
