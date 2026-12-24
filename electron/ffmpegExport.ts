@@ -67,6 +67,8 @@ interface ExportSession {
 }
 
 let currentSession: ExportSession | null = null;
+let activeFastExportProcess: ChildProcessWithoutNullStreams | null = null;
+let activeFastExportTempFiles: string[] = [];
 
 // ─── 启动导出会话 ─────────────────────────────────────────────
 export interface StartExportOptions {
@@ -382,6 +384,29 @@ export function finishExport(): void {
 
 // ─── 取消导出（用于用户主动中止）────────────────────────────
 export function cancelExport(): void {
+  if (activeFastExportProcess) {
+    console.log('[FastExport] 用户取消快速导出');
+    try {
+      activeFastExportProcess.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+    activeFastExportProcess = null;
+    const filesToClean = activeFastExportTempFiles;
+    activeFastExportTempFiles = [];
+    setTimeout(() => {
+      for (const f of filesToClean) {
+        if (fs.existsSync(f)) {
+          try {
+            fs.unlinkSync(f);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }, 400);
+  }
+
   if (!currentSession) return;
 
   console.log('[FFmpegExport] 用户取消导出');
@@ -418,6 +443,20 @@ export interface FastExportOptions {
   borderRadius?: number;   // 圆角半径
   background?: string;     // 背景色，如 '#1a1a2e'
   crf?: number;
+  /** 预烘焙的镂空边框 PNG (base64, 不含 data: 前缀)，含壁纸+模糊+阴影+圆角透明洞 */
+  overlayPngBase64?: string;
+  /** 视频在目标画布中的显示区域（像素） */
+  videoRect?: { x: number; y: number; width: number; height: number };
+  /** 源视频裁剪区域（像素） */
+  cropRect?: { sx: number; sy: number; sw: number; sh: number };
+  /** 剪辑保留片段（秒）；未传或仅完整一段时走音频直通 */
+  segments?: Array<{ start: number; end: number }>;
+  /** 动态缩放区域（已映射到剪辑后时间轴，单位：秒） */
+  zoomRegions?: Array<{ startSec: number; endSec: number; scale: number; focusX: number; focusY: number }>;
+  /** 是否包含音频轨（配合 segments 裁剪时使用） */
+  hasAudio?: boolean;
+  /** 编码模式：'cpu' 强制多线程 libx264 superfast，'auto' 自动按 GPU 选择 */
+  encoderMode?: 'cpu' | 'auto';
   onProgress?: (progress: { percentage: number; speed: string }) => void;
   onDone?: (result: { success: boolean; outputPath?: string; error?: string }) => void;
 }
@@ -433,6 +472,13 @@ export function fastExport(options: FastExportOptions): Promise<{ success: boole
       padding = 32,
       background = '#1a1a2e',
       crf = 18,
+      overlayPngBase64,
+      videoRect,
+      cropRect,
+      segments,
+      zoomRegions,
+      hasAudio = true,
+      encoderMode = 'auto',
     } = options;
 
     // 转换 file:// URL
@@ -452,24 +498,148 @@ export function fastExport(options: FastExportOptions): Promise<{ success: boole
       fs.mkdirSync(dir, { recursive: true });
     }
 
+    // 若传入了预烘焙镂空边框 PNG，写入临时文件供 FFmpeg 叠加
+    let overlayTempPath: string | null = null;
+    if (overlayPngBase64) {
+      try {
+        overlayTempPath = path.join(dir, `overlay_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.png`);
+        fs.writeFileSync(overlayTempPath, Buffer.from(overlayPngBase64, 'base64'));
+      } catch (e) {
+        console.error('[FastExport] 写入边框叠加 PNG 失败:', e);
+        resolve({ success: false, error: `写入边框叠加图失败: ${(e as Error).message}` });
+        return;
+      }
+    }
+
+    const cleanupOverlay = () => {
+      if (overlayTempPath && fs.existsSync(overlayTempPath)) {
+        try {
+          fs.unlinkSync(overlayTempPath);
+        } catch {
+          // ignore
+        }
+      }
+    };
+
     const ffmpegPath = getFfmpegPath();
-    const gpu = getGpuType();
-    console.log('[FastExport] GPU 类型:', gpu, '输入:', finalInputPath);
-
-    // 计算视频区域尺寸（画布 - 内边距）
-    const videoW = width - padding * 2;
-    const videoH = height - padding * 2;
-
-    // 构建 FFmpeg 滤镜图（Lanczos 高精度缩放 + BT.709 色彩空间，保障文字锐利度）
-    const filterComplex = [
-      `[0:v]scale=${videoW}:${videoH}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd+full_chroma_int,` +
-      `pad=${videoW}:${videoH}:(ow-iw)/2:(oh-ih)/2:color=${background},` +
-      `fps=${fps}[scaled]`,
-      `color=c=${background}:s=${width}x${height}:r=${fps}[bg]`,
-      `[bg][scaled]overlay=${padding}:${padding}:shortest=1[out]`
-    ].join(';');
+    const gpu = encoderMode === 'cpu' ? 'cpu' : getGpuType();
+    console.log('[FastExport] 模式:', encoderMode, 'GPU:', gpu, '输入:', finalInputPath);
 
     const inputArgs: string[] = ['-i', finalInputPath];
+    if (overlayTempPath) {
+      inputArgs.push('-loop', '1', '-i', overlayTempPath);
+    }
+
+    const hasTrims = Boolean(segments && segments.length > 0);
+    // 剪辑模式下探测源视频是否真的包含音频轨，避免静音模式录制的纯视频 MP4 触发 [0:a] 找不到流报错
+    let effectiveHasAudio = hasAudio;
+    if (hasTrims && effectiveHasAudio) {
+      try {
+        const { spawnSync } = require('node:child_process');
+        const probe = spawnSync(ffmpegPath, ['-i', finalInputPath], { encoding: 'utf8', timeout: 3000 });
+        if (probe.stderr && !/Stream #\d+:\d+.*Audio:/i.test(probe.stderr)) {
+          effectiveHasAudio = false;
+        }
+      } catch {
+        // ignore probe error
+      }
+    }
+
+    const filters: string[] = [];
+    let videoInputLabel = '0:v';
+    let audioMapArgs: string[];
+
+    if (hasTrims && segments) {
+      const vLabels: string[] = [];
+      const aLabels: string[] = [];
+      segments.forEach((seg, idx) => {
+        const start = Math.max(0, seg.start).toFixed(4);
+        const end = Math.max(seg.start + 0.01, seg.end).toFixed(4);
+        filters.push(`[0:v]trim=start=${start}:end=${end},setpts=PTS-STARTPTS[vt${idx}]`);
+        vLabels.push(`[vt${idx}]`);
+        if (effectiveHasAudio) {
+          filters.push(`[0:a]atrim=start=${start}:end=${end},asetpts=PTS-STARTPTS[at${idx}]`);
+          aLabels.push(`[at${idx}]`);
+        }
+      });
+
+      if (segments.length > 1) {
+        filters.push(`${vLabels.join('')}concat=n=${segments.length}:v=1:a=0[vtrimmed]`);
+        videoInputLabel = 'vtrimmed';
+        if (effectiveHasAudio) {
+          filters.push(`${aLabels.join('')}concat=n=${segments.length}:v=0:a=1[atrimmed]`);
+          audioMapArgs = ['-map', '[atrimmed]', '-c:a', 'aac', '-b:a', '192k'];
+        } else {
+          audioMapArgs = ['-an'];
+        }
+      } else {
+        videoInputLabel = 'vt0';
+        audioMapArgs = effectiveHasAudio ? ['-map', '[at0]', '-c:a', 'aac', '-b:a', '192k'] : ['-an'];
+      }
+    } else {
+      // 无剪辑时音频零重编码直接 copy
+      audioMapArgs = ['-map', '0:a?', '-c:a', 'copy'];
+    }
+
+    if (overlayTempPath && videoRect) {
+      const targetW = Math.max(2, Math.round(videoRect.width / 2) * 2);
+      const targetH = Math.max(2, Math.round(videoRect.height / 2) * 2);
+      const posX = Math.max(0, Math.round(videoRect.x));
+      const posY = Math.max(0, Math.round(videoRect.y));
+
+      const cropPrefix =
+        cropRect && cropRect.sw > 0 && cropRect.sh > 0
+          ? `crop=${Math.round(cropRect.sw)}:${Math.round(cropRect.sh)}:${Math.round(cropRect.sx)}:${Math.round(cropRect.sy)},`
+          : '';
+
+      filters.push(
+        `[${videoInputLabel}]${cropPrefix}scale=${targetW}:${targetH}:flags=bicubic,` +
+          `pad=${width}:${height}:${posX}:${posY}:color=black,fps=${fps}[vpad]`
+      );
+
+      if (zoomRegions && zoomRegions.length > 0) {
+        // 使用 FFmpeg 原生 zoompan 实现逐帧 smoothStep 动态放大（严格限制在 [startSec, endSec] 内）
+        const zTerms: string[] = [];
+        let fxExpr = '0.5';
+        let fyExpr = '0.5';
+
+        // 从后往前嵌套 if(between(...))，生成焦点坐标表达式
+        for (let i = zoomRegions.length - 1; i >= 0; i--) {
+          const r = zoomRegions[i];
+          const dur = Math.max(0.02, r.endSec - r.startSec);
+          const tr = Math.min(0.6, dur / 2);
+          const s = r.startSec.toFixed(4);
+          const e = r.endSec.toFixed(4);
+          const trS = tr.toFixed(4);
+          const delta = Math.max(0, r.scale - 1).toFixed(4);
+          const u = `min(clip((it-${s})/${trS}\\,0\\,1)\\,clip((${e}-it)/${trS}\\,0\\,1))`;
+          zTerms.push(`${delta}*(${u}*${u}*(3-2*${u}))`);
+          fxExpr = `if(between(it\\,${s}\\,${e})\\,${r.focusX.toFixed(4)}\\,${fxExpr})`;
+          fyExpr = `if(between(it\\,${s}\\,${e})\\,${r.focusY.toFixed(4)}\\,${fyExpr})`;
+        }
+
+        const zExpr = `1+${zTerms.join('+')}`;
+        const xExpr = `clip((${fxExpr})*iw-iw/zoom/2\\,0\\,iw-iw/zoom)`;
+        const yExpr = `clip((${fyExpr})*ih-ih/zoom/2\\,0\\,ih-ih/zoom)`;
+        filters.push(
+          `[vpad][1:v]overlay=0:0:shortest=1:format=auto,` +
+            `zoompan=z='${zExpr}':x='${xExpr}':y='${yExpr}':d=1:s=${width}x${height}:fps=${fps}[out]`
+        );
+      } else {
+        filters.push(`[vpad][1:v]overlay=0:0:shortest=1:format=auto[out]`);
+      }
+    } else {
+      const videoW = Math.max(2, width - padding * 2);
+      const videoH = Math.max(2, height - padding * 2);
+      filters.push(
+        `[${videoInputLabel}]scale=${videoW}:${videoH}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd+full_chroma_int,` +
+          `pad=${videoW}:${videoH}:(ow-iw)/2:(oh-ih)/2:color=${background},fps=${fps}[scaled]`
+      );
+      filters.push(`color=c=${background}:s=${width}x${height}:r=${fps}[bg]`);
+      filters.push(`[bg][scaled]overlay=${padding}:${padding}:shortest=1[out]`);
+    }
+
+    const filterComplex = filters.join(';');
 
     const fastColorArgs = [
       '-colorspace', 'bt709',
@@ -479,76 +649,93 @@ export function fastExport(options: FastExportOptions): Promise<{ success: boole
     ];
 
     let encoderArgs: string[];
-    if (process.platform === 'darwin') {
+    if (encoderMode === 'cpu') {
+      encoderArgs = [
+        '-c:v', 'libx264',
+        '-preset', 'superfast',
+        '-crf', String(crf),
+        '-profile:v', 'high',
+        '-pix_fmt', 'yuv420p',
+        ...fastColorArgs,
+      ];
+    } else if (process.platform === 'darwin') {
       encoderArgs = ['-c:v', 'h264_videotoolbox', '-q:v', '75', '-profile:v', 'high', '-pix_fmt', 'yuv420p', ...fastColorArgs];
     } else if (gpu === 'nvidia') {
       encoderArgs = ['-c:v', 'h264_nvenc', '-preset', 'p4', '-tune', 'hq', '-rc', 'vbr', '-cq', String(crf), '-b:v', '0', '-profile:v', 'high', '-pix_fmt', 'yuv420p', ...fastColorArgs];
-    } else if (gpu === 'amd') {
-      encoderArgs = ['-c:v', 'h264_amf', '-rc', 'cqp', '-qp_i', String(crf), '-qp_p', String(crf), '-quality', 'balanced', '-profile:v', 'high', '-pix_fmt', 'yuv420p', ...fastColorArgs];
     } else if (gpu === 'intel') {
-      encoderArgs = ['-c:v', 'h264_qsv', '-preset', 'medium', '-global_quality', String(crf), '-profile:v', 'high', '-pix_fmt', 'nv12', ...fastColorArgs];
+      encoderArgs = ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', String(crf), '-profile:v', 'high', '-pix_fmt', 'nv12', ...fastColorArgs];
     } else {
-      encoderArgs = ['-c:v', 'libx264', '-crf', String(crf), '-preset', 'medium', '-profile:v', 'high', '-pix_fmt', 'yuv420p', ...fastColorArgs];
+      encoderArgs = ['-c:v', 'libx264', '-preset', 'superfast', '-crf', String(crf), '-profile:v', 'high', '-pix_fmt', 'yuv420p', ...fastColorArgs];
     }
 
     const ffmpegArgs = [
       ...inputArgs,
       '-filter_complex', filterComplex,
       '-map', '[out]',
-      '-map', '0:a?',            // 如果有音频就映射
+      ...audioMapArgs,
       ...encoderArgs,
-      '-c:a', 'aac',
-      '-b:a', '192k',
-      '-af', 'aresample=async=1',
       '-movflags', '+faststart',
       '-threads', '0',
       '-y',
       outputPath,
     ];
 
-    console.log('[FastExport] 启动纯 FFmpeg 管线:', ffmpegPath, ffmpegArgs.join(' '));
+    console.log('[FastExport] 启动 FFmpeg 极速管线:', ffmpegPath);
 
     const ffmpegProcess = spawn(ffmpegPath, ffmpegArgs, {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+    activeFastExportProcess = ffmpegProcess;
+    activeFastExportTempFiles = overlayTempPath ? [outputPath, overlayTempPath] : [outputPath];
 
-    let duration = 0;
+    let duration = hasTrims && segments
+      ? segments.reduce((acc, s) => acc + Math.max(0, s.end - s.start), 0)
+      : 0;
 
     ffmpegProcess.stderr.on('data', (data: Buffer) => {
       const msg = data.toString();
-      
-      // 解析总时长
-      const durationMatch = msg.match(/Duration:\s*(\d+):(\d+):(\d+\.\d+)/);
-      if (durationMatch) {
-        duration = parseInt(durationMatch[1]) * 3600 + parseInt(durationMatch[2]) * 60 + parseFloat(durationMatch[3]);
+
+      if (duration <= 0) {
+        const durationMatch = msg.match(/Duration:\s*(\d+):(\d+):(\d+\.\d+)/);
+        if (durationMatch) {
+          duration =
+            parseInt(durationMatch[1]) * 3600 +
+            parseInt(durationMatch[2]) * 60 +
+            parseFloat(durationMatch[3]);
+        }
       }
 
-      // 解析进度
       const timeMatch = msg.match(/time=(\d+):(\d+):(\d+\.\d+)/);
       const speedMatch = msg.match(/speed=\s*([\d.]+)x/);
       if (timeMatch && duration > 0 && options.onProgress) {
-        const currentTime = parseInt(timeMatch[1]) * 3600 + parseInt(timeMatch[2]) * 60 + parseFloat(timeMatch[3]);
-        const percentage = Math.min(Math.round((currentTime / duration) * 100), 100);
+        const currentTime =
+          parseInt(timeMatch[1]) * 3600 +
+          parseInt(timeMatch[2]) * 60 +
+          parseFloat(timeMatch[3]);
+        const percentage = Math.min(Math.round((currentTime / duration) * 100), 99);
         const speed = speedMatch ? speedMatch[1] + 'x' : '';
         options.onProgress({ percentage, speed });
-      }
-
-      if (!msg.includes('frame=') || process.env.NODE_ENV === 'development') {
-        console.log('[FastExport]', msg.trim());
       }
     });
 
     ffmpegProcess.on('close', (code: number | null) => {
+      activeFastExportProcess = null;
+      activeFastExportTempFiles = [];
+      cleanupOverlay();
+
       const result = code === 0
         ? { success: true, outputPath }
         : { success: false, error: `FFmpeg 退出码: ${code}` };
-      
+
       console.log('[FastExport]', code === 0 ? '导出成功!' : `导出失败 (code=${code})`);
       options.onDone?.(result);
       resolve(result);
     });
 
     ffmpegProcess.on('error', (err: Error) => {
+      activeFastExportProcess = null;
+      activeFastExportTempFiles = [];
+      cleanupOverlay();
       console.error('[FastExport] 进程错误:', err);
       resolve({ success: false, error: err.message });
     });

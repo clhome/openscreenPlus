@@ -3,11 +3,71 @@ import type { BrowserWindow as BrowserWindowType } from 'electron'
 const require = createRequire(import.meta.url)
 const { ipcMain, desktopCapturer, shell, app, dialog, screen } = require('electron')
 import fs from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { RECORDINGS_DIR } from '../main'
 import { uIOhook, UiohookMouseEvent } from 'uiohook-napi'
 import { remuxToMp4 } from '../ffmpegExport'
 import { nativeRecorder } from '../nativeRecorder'
+
+const execFileAsync = promisify(execFile)
+
+interface HardwareProfileResult {
+  platform: string
+  cpuModel: string
+  cpuCores: number
+  totalMemoryGB: number
+  gpus: string[]
+  gpuTier: 'high' | 'medium' | 'low'
+}
+
+let cachedHardwareProfile: HardwareProfileResult | null = null
+
+function classifyGpuTier(gpus: string[], platform: string): 'high' | 'medium' | 'low' {
+  if (platform === 'darwin') return 'high'
+  const joined = gpus.join(' ').toLowerCase()
+  if (
+    /rtx\s*\d|gtx\s*(16|20|30|40|50)|rx\s*(6|7|8|9)\d{2}|arc\s*a\d|quadro\s*rtx|radeon\s*pro\s*w/.test(joined)
+  ) {
+    return 'high'
+  }
+  if (
+    /gtx\s*(9|10)|rx\s*(5|4)\d{2}|iris\s*(xe|plus)|uhd\s*graphics\s*(6|7)|radeon\s*graphics/.test(joined)
+  ) {
+    return 'medium'
+  }
+  return 'low'
+}
+
+async function detectPhysicalGpus(): Promise<string[]> {
+  if (process.platform === 'win32') {
+    try {
+      const { stdout } = await execFileAsync(
+        'powershell',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          'Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name',
+        ],
+        { timeout: 3000 }
+      )
+      const virtualPattern = /oray|mumu|virtual|parsec|spacedesk|usb\s*mini|basic\s*display|idd|citrix|vmware/i
+      return stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0 && !virtualPattern.test(s))
+    } catch {
+      return []
+    }
+  }
+  if (process.platform === 'darwin') {
+    return ['Apple VideoToolbox GPU']
+  }
+  return []
+}
 
 let selectedSource: any = null
 let mouseTrackingInterval: NodeJS.Timeout | null = null
@@ -497,6 +557,28 @@ export function registerIpcHandlers(
 
   ipcMain.handle('get-platform', () => {
     return process.platform;
+  });
+
+  ipcMain.handle('get-hardware-profile', async (): Promise<HardwareProfileResult> => {
+    if (cachedHardwareProfile) {
+      return cachedHardwareProfile;
+    }
+    const cpus = os.cpus();
+    const cpuModel = (cpus[0]?.model || 'Unknown CPU').replace(/\s+/g, ' ').trim();
+    const cpuCores = Math.max(1, cpus.length);
+    const totalMemoryGB = Math.max(1, Math.round(os.totalmem() / (1024 * 1024 * 1024)));
+    const gpus = await detectPhysicalGpus();
+    const gpuTier = classifyGpuTier(gpus, process.platform);
+
+    cachedHardwareProfile = {
+      platform: process.platform,
+      cpuModel,
+      cpuCores,
+      totalMemoryGB,
+      gpus,
+      gpuTier,
+    };
+    return cachedHardwareProfile;
   });
 
   // 获取视频对应的鼠标位置数据

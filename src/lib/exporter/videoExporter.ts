@@ -1,14 +1,16 @@
-import type { ExportConfig, ExportProgress, ExportResult } from './types';
+import type { ExportConfig, ExportProgress, ExportResult, ExportStrategy } from './types';
 import { VideoFileDecoder } from './videoDecoder';
 import { FrameRenderer } from './frameRenderer';
 import { VideoMuxer } from './muxer';
 import { AudioExtractor } from './audioExtractor';
 import { MP4Demuxer } from './mp4Demuxer';
-import type {
-  ZoomRegion,
-  CropRegion,
-  TrimRegion,
-  AnnotationRegion,
+import { recordExportSpeedSample } from './strategyEstimator';
+import {
+  ZOOM_DEPTH_SCALES,
+  type ZoomRegion,
+  type CropRegion,
+  type TrimRegion,
+  type AnnotationRegion,
 } from '@/components/video-editor/types';
 
 export interface VideoExporterConfig extends ExportConfig {
@@ -27,6 +29,7 @@ export interface VideoExporterConfig extends ExportConfig {
   annotationRegions?: AnnotationRegion[];
   previewWidth?: number;
   previewHeight?: number;
+  exportStrategy?: ExportStrategy;
   onProgress?: (progress: ExportProgress) => void;
 }
 
@@ -138,6 +141,18 @@ export class VideoExporter {
       this.videoElement = this.decoder.getVideoElement();
       if (!this.videoElement) throw new Error('Video element not available');
 
+      const segments = this.computeKeptSegments(videoInfo.duration);
+
+      // 1.5 若用户选择 FFmpeg CPU 多线程极速方案且无文字/图形标注，走预烘焙镂空边框 + 原生 libx264 (+ 动态 zoompan) 极速路径
+      const hasAnnotations = Boolean(this.config.annotationRegions && this.config.annotationRegions.length > 0);
+      if (
+        this.config.exportStrategy === 'ffmpeg_cpu' &&
+        !hasAnnotations &&
+        Boolean(window.electronAPI?.ffmpegExport)
+      ) {
+        return await this.exportWithFfmpegCpuOverlay(videoInfo, segments);
+      }
+
       this.renderer = new FrameRenderer({
         width: this.config.width,
         height: this.config.height,
@@ -158,8 +173,6 @@ export class VideoExporter {
         sharpenEnabled: true,
       });
       await this.renderer.initialize();
-
-      const segments = this.computeKeptSegments(videoInfo.duration);
 
       // 2. 优先走全硬件零拷贝 WebCodecs 管线（MP4Demuxer -> VideoDecoder -> GPU FrameRenderer -> VideoEncoder -> StreamMuxer）
       const isMp4Source = this.config.videoUrl.toLowerCase().includes('.mp4');
@@ -289,6 +302,15 @@ export class VideoExporter {
 
           await Promise.all(this.muxingPromises);
           const muxResult = await this.muxer!.finalize();
+
+          // 记录本机本次导出真实吞吐，持续校准预计耗时模型
+          recordExportSpeedSample({
+            strategy: this.config.exportStrategy ?? 'hybrid',
+            processedFrames,
+            elapsedSec: Math.max(0.1, (performance.now() - startTimeMs) / 1000),
+            width: this.config.width,
+            height: this.config.height,
+          });
 
           this.config.onProgress?.({
             currentFrame: totalFrames,
@@ -439,7 +461,10 @@ export class VideoExporter {
       new MP4Demuxer(this.config.videoUrl, {
         onConfig: (config) => {
           if (decoder && decoder.state === 'unconfigured') {
-            decoder.configure({ ...config, hardwareAcceleration: 'prefer-hardware' });
+            const strategy = this.config.exportStrategy ?? 'hybrid';
+            const decoderAccel: HardwareAcceleration =
+              strategy === 'gpu' ? 'prefer-hardware' : 'prefer-software';
+            decoder.configure({ ...config, hardwareAcceleration: decoderAccel });
           }
         },
         onChunk: (chunk) => {
@@ -707,9 +732,13 @@ export class VideoExporter {
       ? ['avc1.640034', 'avc1.640033', 'avc1.4d0034']
       : [this.config.codec || 'avc1.640033', 'avc1.640032', 'avc1.4d0033'];
 
+    const strategy = this.config.exportStrategy ?? 'hybrid';
+    const encoderAccel: HardwareAcceleration =
+      strategy === 'cpu' ? 'prefer-software' : 'prefer-hardware';
+
     let chosenConfig: VideoEncoderConfig | null = null;
     for (const codec of candidateCodecs) {
-      const hwConfig: VideoEncoderConfig = {
+      const candidateConfig: VideoEncoderConfig = {
         codec,
         width: this.config.width,
         height: this.config.height,
@@ -718,11 +747,11 @@ export class VideoExporter {
         // quality 模式禁止编码器主动丢帧（realtime 模式会在码率波动时直接丢帧导致画面卡顿）
         latencyMode: 'quality',
         bitrateMode: 'variable',
-        hardwareAcceleration: 'prefer-hardware',
+        hardwareAcceleration: encoderAccel,
       };
-      const hwSupport = await VideoEncoder.isConfigSupported(hwConfig).catch(() => ({ supported: false }));
-      if (hwSupport.supported) {
-        chosenConfig = hwConfig;
+      const support = await VideoEncoder.isConfigSupported(candidateConfig).catch(() => ({ supported: false }));
+      if (support.supported) {
+        chosenConfig = candidateConfig;
         this.activeCodec = codec;
         break;
       }
@@ -802,6 +831,148 @@ export class VideoExporter {
   }
 
   /**
+   * FFmpeg CPU 多线程极速导出路径：
+   * 1. 前端一次性预烘焙带抗锯齿圆角透明洞的壁纸+模糊+3层阴影边框 PNG
+   * 2. 原生 FFmpeg 使用多线程 libx264 superfast 直接 overlay 合成并直通音频，速度提升 3~4 倍
+   */
+  private async exportWithFfmpegCpuOverlay(
+    videoInfo: { width: number; height: number; duration: number },
+    segments: Array<{ start: number; end: number }>
+  ): Promise<ExportResult> {
+    const startTimeMs = performance.now();
+    const effectiveDuration = segments.reduce((acc, seg) => acc + Math.max(0, seg.end - seg.start), 0);
+    const totalFrames = Math.max(1, Math.ceil(effectiveDuration * this.config.frameRate));
+
+    const overlayRenderer = new FrameRenderer({
+      width: this.config.width,
+      height: this.config.height,
+      wallpaper: this.config.wallpaper,
+      zoomRegions: [],
+      showShadow: this.config.showShadow,
+      shadowIntensity: this.config.shadowIntensity,
+      showBlur: this.config.showBlur,
+      borderRadius: this.config.borderRadius,
+      padding: this.config.padding,
+      cropRegion: this.config.cropRegion,
+      videoWidth: videoInfo.width,
+      videoHeight: videoInfo.height,
+      previewWidth: this.config.previewWidth,
+      previewHeight: this.config.previewHeight,
+    });
+
+    const { overlayPngBase64, videoRect, cropRect } = await overlayRenderer.renderStaticOverlayPng();
+    overlayRenderer.destroy();
+
+    if (this.cancelled) {
+      return { success: false, error: 'Export cancelled' };
+    }
+
+    const tempPath = `export_${Date.now()}.mp4`;
+    const hasTrims = Boolean(this.config.trimRegions && this.config.trimRegions.length > 0);
+
+    // 将源时间轴上的 ZoomRegion 映射到剪辑后的输出时间轴（秒）
+    const mappedZoomRegions: Array<{
+      startSec: number;
+      endSec: number;
+      scale: number;
+      focusX: number;
+      focusY: number;
+    }> = [];
+    if (this.config.zoomRegions && this.config.zoomRegions.length > 0) {
+      for (const zr of this.config.zoomRegions) {
+        const zStart = zr.startMs / 1000;
+        const zEnd = zr.endMs / 1000;
+        const scale = ZOOM_DEPTH_SCALES[zr.depth] ?? 2.2;
+        let cumOut = 0;
+        for (const seg of segments) {
+          const ovStart = Math.max(zStart, seg.start);
+          const ovEnd = Math.min(zEnd, seg.end);
+          if (ovEnd - ovStart > 0.02) {
+            mappedZoomRegions.push({
+              startSec: cumOut + (ovStart - seg.start),
+              endSec: cumOut + (ovEnd - seg.start),
+              scale,
+              focusX: zr.focus.cx,
+              focusY: zr.focus.cy,
+            });
+          }
+          cumOut += Math.max(0, seg.end - seg.start);
+        }
+      }
+    }
+
+    let unsubProgress: (() => void) | null = null;
+    if (this.config.onProgress && window.electronAPI.ffmpegExport.onProgress) {
+      unsubProgress = window.electronAPI.ffmpegExport.onProgress(
+        (progress: { percentage: number; speed: string }) => {
+          const pct = Math.max(0, Math.min(99, progress.percentage));
+          const elapsedSec = Math.max(0.1, (performance.now() - startTimeMs) / 1000);
+          const remaining = pct > 2 ? Math.ceil((elapsedSec * (100 - pct)) / pct) : 0;
+          this.config.onProgress?.({
+            currentFrame: Math.round((pct / 100) * totalFrames),
+            totalFrames,
+            percentage: pct,
+            estimatedTimeRemaining: remaining,
+          });
+        }
+      );
+    }
+
+    try {
+      const result = await window.electronAPI.ffmpegExport.fastExport!({
+        inputPath: this.config.videoUrl,
+        outputPath: tempPath,
+        width: this.config.width,
+        height: this.config.height,
+        fps: this.config.frameRate,
+        crf: 18,
+        overlayPngBase64,
+        videoRect,
+        cropRect,
+        segments: hasTrims ? segments : undefined,
+        zoomRegions: mappedZoomRegions.length > 0 ? mappedZoomRegions : undefined,
+        hasAudio: true,
+        encoderMode: 'cpu',
+      });
+
+      unsubProgress?.();
+
+      if (this.cancelled) {
+        return { success: false, error: 'Export cancelled' };
+      }
+
+      if (!result.success || !result.outputPath) {
+        throw new Error(result.error || 'FFmpeg CPU 极速导出失败');
+      }
+
+      recordExportSpeedSample({
+        strategy: 'ffmpeg_cpu',
+        processedFrames: totalFrames,
+        elapsedSec: Math.max(0.1, (performance.now() - startTimeMs) / 1000),
+        width: this.config.width,
+        height: this.config.height,
+      });
+
+      this.config.onProgress?.({
+        currentFrame: totalFrames,
+        totalFrames,
+        percentage: 100,
+        estimatedTimeRemaining: 0,
+      });
+
+      return {
+        success: true,
+        filePath: result.outputPath,
+      };
+    } catch (error) {
+      console.error('[VideoExporter] FFmpeg CPU overlay export error:', error);
+      return { success: false, error: String(error) };
+    } finally {
+      unsubProgress?.();
+    }
+  }
+
+  /**
    * 纯 FFmpeg 极速直通路径（仅纯色背景、无任何特效时触发）
    */
   private async exportFastPath(): Promise<ExportResult> {
@@ -809,7 +980,7 @@ export class VideoExporter {
     const bgColor = this.config.wallpaper.startsWith('#') ? this.config.wallpaper : '#1a1a2e';
 
     let unsubProgress: (() => void) | null = null;
-    if (this.config.onProgress) {
+    if (this.config.onProgress && window.electronAPI.ffmpegExport.onProgress) {
       unsubProgress = window.electronAPI.ffmpegExport.onProgress((progress: { percentage: number }) => {
         this.config.onProgress?.({
           currentFrame: 0,
@@ -825,7 +996,7 @@ export class VideoExporter {
       const paddingScale = 1.0 - ((this.config.padding ?? 0) / 100) * 0.4;
       const paddingPx = Math.round(((1.0 - paddingScale) * Math.min(this.config.width, this.config.height)) / 2);
 
-      const result = await window.electronAPI.ffmpegExport.fastExport({
+      const result = await window.electronAPI.ffmpegExport.fastExport!({
         inputPath: this.config.videoUrl,
         outputPath: tempPath,
         width: this.config.width,
@@ -862,6 +1033,7 @@ export class VideoExporter {
       this.wakeEncodeSlot = null;
       wake();
     }
+    void window.electronAPI?.ffmpegExport?.cancel?.();
     void this.muxer?.abort();
     this.cleanup();
   }

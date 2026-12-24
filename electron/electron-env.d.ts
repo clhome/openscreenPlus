@@ -98,6 +98,13 @@ interface Window {
         borderRadius?: number;
         background?: string;
         crf?: number;
+        overlayPngBase64?: string;
+        videoRect?: { x: number; y: number; width: number; height: number };
+        cropRect?: { sx: number; sy: number; sw: number; sh: number };
+        segments?: Array<{ start: number; end: number }>;
+        zoomRegions?: Array<{ startSec: number; endSec: number; scale: number; focusX: number; focusY: number }>;
+        hasAudio?: boolean;
+        encoderMode?: 'cpu' | 'auto';
       }) => Promise<{ success: boolean; outputPath?: string; error?: string }>;
       onProgress: (
         callback: (progress: { percentage: number; speed: string }) => void
@@ -110,6 +117,15 @@ interface Window {
       close: (streamId: string) => Promise<{ ok: boolean; filePath?: string; error?: string }>;
       abort: (streamId: string) => Promise<{ ok: boolean; error?: string }>;
     };
+    // 主机硬件画像探测
+    getHardwareProfile: () => Promise<{
+      platform: string;
+      cpuModel: string;
+      cpuCores: number;
+      totalMemoryGB: number;
+      gpus: string[];
+      gpuTier: 'high' | 'medium' | 'low';
+    }>;
     // 原生 Rust 硬件录屏引擎
     nativeRecorder: {
       check: () => Promise<{ available: boolean; platform?: string; capabilities?: string[] }>;

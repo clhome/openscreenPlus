@@ -614,11 +614,16 @@ app.whenReady().then(async () => {
     return getExportStatus();
   });
 
-  // ── 导出：纯 FFmpeg 快速导出（10-20x 速度）─────────────
+  // ── 导出：纯 FFmpeg 快速导出（支持镂空壁纸/阴影/圆角 PNG 叠加 + 多线程 libx264）──
   ipcMain.handle('ffmpeg:fast-export', async (_event, options: FastExportOptions) => {
     try {
+      await fs.mkdir(EXPORT_TEMP_DIR, { recursive: true });
+      const safeOutPath = path.isAbsolute(options.outputPath)
+        ? options.outputPath
+        : path.join(EXPORT_TEMP_DIR, path.basename(options.outputPath));
       const result = await fastExport({
         ...options,
+        outputPath: safeOutPath,
         onProgress: (progress) => {
           _event.sender.send('ffmpeg:export-progress', progress);
         },

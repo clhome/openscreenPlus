@@ -142,6 +142,8 @@ export class FrameRenderer {
   private bgTex: WebGLTexture | null = null;
   private shadowTex: WebGLTexture | null = null;
   private videoTex: WebGLTexture | null = null;
+  private videoTexWidth = 0;
+  private videoTexHeight = 0;
   private annotTex: WebGLTexture | null = null;
 
   private uCameraOffsetLoc: WebGLUniformLocation | null = null;
@@ -560,11 +562,19 @@ export class FrameRenderer {
     const { width, height } = this.layoutCache.stageSize;
     const timeMs = timestamp / 1000;
 
-    // 1. 零拷贝 GPU 上传 VideoFrame 到 TEXTURE2
+    // 1. 零拷贝 GPU 上传 VideoFrame 到 TEXTURE2（首帧分配显存，后续帧 texSubImage2D 原地覆写，避免每帧显存重分配）
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.videoTex);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, videoFrame);
+    const frameW = videoFrame.displayWidth || videoFrame.codedWidth;
+    const frameH = videoFrame.displayHeight || videoFrame.codedHeight;
+    if (frameW !== this.videoTexWidth || frameH !== this.videoTexHeight) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, videoFrame);
+      this.videoTexWidth = frameW;
+      this.videoTexHeight = frameH;
+    } else {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, videoFrame);
+    }
 
     // 2. 更新缩放相机变换
     this.updateAnimationState(timeMs);
@@ -668,6 +678,86 @@ export class FrameRenderer {
     state.focusY = targetFocus.cy;
   }
 
+  /**
+   * 预烘焙一张带抗锯齿圆角透明洞的静态边框 PNG（壁纸 + 模糊 + 3 层圆角阴影），
+   * 供 FFmpeg 多线程极速导出直接 overlay 叠加，无需初始化 WebGL2 上下文
+   */
+  async renderStaticOverlayPng(): Promise<{
+    overlayPngBase64: string;
+    videoRect: { x: number; y: number; width: number; height: number };
+    cropRect?: { sx: number; sy: number; sw: number; sh: number };
+  }> {
+    this.computeLayout();
+    const layout = this.layoutCache!;
+
+    const composite = document.createElement('canvas');
+    composite.width = this.config.width;
+    composite.height = this.config.height;
+    const ctx = composite.getContext('2d');
+    if (!ctx) {
+      throw new Error('Failed to create 2D canvas for static overlay');
+    }
+
+    // 1. 绘制背景壁纸（含可选模糊）
+    const bgCanvas = await this.createBackgroundCanvas();
+    ctx.drawImage(bgCanvas, 0, 0);
+
+    // 2. 绘制多层柔和圆角阴影
+    if (this.config.showShadow && this.config.shadowIntensity > 0) {
+      const shadowCanvas = this.createBakedShadowCanvas(layout);
+      if (shadowCanvas) {
+        ctx.drawImage(shadowCanvas, this.shadowRect.x, this.shadowRect.y);
+      }
+    }
+
+    // 3. 将视频显示的圆角矩形区域精准镂空为透明，FFmpeg 叠在视频之上即可呈现完美圆角与阴影
+    const { x, y, width: rw, height: rh } = layout.maskRect;
+    const r = Math.max(0, Math.min(layout.scaledBorderRadius, rw / 2, rh / 2));
+    ctx.save();
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.beginPath();
+    if (r <= 0.01) {
+      ctx.rect(x, y, rw, rh);
+    } else {
+      ctx.moveTo(x + r, y);
+      ctx.arcTo(x + rw, y, x + rw, y + rh, r);
+      ctx.arcTo(x + rw, y + rh, x, y + rh, r);
+      ctx.arcTo(x, y + rh, x, y, r);
+      ctx.arcTo(x, y, x + rw, y, r);
+      ctx.closePath();
+    }
+    ctx.fill();
+    ctx.restore();
+
+    const dataUrl = composite.toDataURL('image/png');
+    const overlayPngBase64 = dataUrl.replace(/^data:image\/png;base64,/, '');
+
+    const { cropRegion, videoWidth, videoHeight } = this.config;
+    const hasCrop =
+      cropRegion.x > 0.001 ||
+      cropRegion.y > 0.001 ||
+      cropRegion.width < 0.999 ||
+      cropRegion.height < 0.999;
+
+    return {
+      overlayPngBase64,
+      videoRect: {
+        x: Math.round(x),
+        y: Math.round(y),
+        width: Math.max(2, Math.round(rw / 2) * 2),
+        height: Math.max(2, Math.round(rh / 2) * 2),
+      },
+      cropRect: hasCrop
+        ? {
+            sx: Math.round(cropRegion.x * videoWidth),
+            sy: Math.round(cropRegion.y * videoHeight),
+            sw: Math.max(2, Math.round((cropRegion.width * videoWidth) / 2) * 2),
+            sh: Math.max(2, Math.round((cropRegion.height * videoHeight) / 2) * 2),
+          }
+        : undefined,
+    };
+  }
+
   getCanvas(): HTMLCanvasElement {
     if (!this.canvas) {
       throw new Error('Renderer not initialized');
@@ -688,6 +778,8 @@ export class FrameRenderer {
     this.bgTex = null;
     this.shadowTex = null;
     this.videoTex = null;
+    this.videoTexWidth = 0;
+    this.videoTexHeight = 0;
     this.annotTex = null;
     this.vao = null;
     this.program = null;

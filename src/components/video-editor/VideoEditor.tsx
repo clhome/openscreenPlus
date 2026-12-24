@@ -31,7 +31,14 @@ import {
   type FigureData,
   type ZoomMode,
 } from "./types";
-import { VideoExporter, type ExportProgress, type ExportQuality } from "@/lib/exporter";
+import {
+  VideoExporter,
+  recommendExportStrategy,
+  type ExportProgress,
+  type ExportQuality,
+  type ExportStrategy,
+  type HardwareProfile,
+} from "@/lib/exporter";
 import { type AspectRatio, getAspectRatioValue } from "@/utils/aspectRatioUtils";
 import { getAssetPath } from "@/lib/assetPath";
 import { loadMouseData, type MouseData } from "@/lib/mouseTracker";
@@ -66,6 +73,8 @@ export default function VideoEditor() {
   const [showExportDialog, setShowExportDialog] = useState(false);
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>('16:9');
   const [exportQuality, setExportQuality] = useState<ExportQuality>('source');
+  const [exportStrategy, setExportStrategy] = useState<ExportStrategy>('hybrid');
+  const [hardwareProfile, setHardwareProfile] = useState<HardwareProfile | null>(null);
   const [zoomMode, setZoomMode] = useState<ZoomMode>('fixed');
   const [mouseData, setMouseData] = useState<MouseData | null>(null);
 
@@ -132,6 +141,23 @@ export default function VideoEditor() {
       }
     })();
     return () => { mounted = false };
+  }, []);
+
+  // 启动时探测一次本机硬件画像，自动选中最优导出方案
+  useEffect(() => {
+    let mounted = true;
+    (async () => {
+      try {
+        const profile = await window.electronAPI?.getHardwareProfile?.();
+        if (mounted && profile) {
+          setHardwareProfile(profile);
+          setExportStrategy(recommendExportStrategy(profile));
+        }
+      } catch {
+        // ignore hardware probe failure, fallback to hybrid
+      }
+    })();
+    return () => { mounted = false; };
   }, []);
 
   // 【已禁用】当视频加载完成且有点击数据时，自动生成基于点击的缩放区域
@@ -508,6 +534,40 @@ export default function VideoEditor() {
     }
   }, [selectedAnnotationId, annotationRegions]);
 
+  const handleOpenExportDialog = useCallback(() => {
+    if (!videoPath) {
+      toast.error(t('editor.noVideoLoaded'));
+      return;
+    }
+    const video = videoPlaybackRef.current?.video;
+    if (!video) {
+      toast.error(t('editor.videoNotReady'));
+      return;
+    }
+    const hasAnnotations = annotationRegions.length > 0;
+    const effectiveDur = Math.max(
+      0.5,
+      duration - trimRegions.reduce((acc, r) => acc + Math.max(0, (r.endMs - r.startMs) / 1000), 0)
+    );
+    if (hardwareProfile) {
+      setExportStrategy(
+        recommendExportStrategy(
+          hardwareProfile,
+          hasAnnotations,
+          exportQuality,
+          effectiveDur,
+          video.videoWidth || 1920,
+          video.videoHeight || 1080
+        )
+      );
+    } else if (hasAnnotations && exportStrategy === 'ffmpeg_cpu') {
+      setExportStrategy('hybrid');
+    }
+    setExportError(null);
+    setExportProgress(null);
+    setShowExportDialog(true);
+  }, [videoPath, annotationRegions.length, duration, trimRegions, hardwareProfile, exportQuality, exportStrategy, t]);
+
   const handleExport = useCallback(async () => {
     if (!videoPath) {
       toast.error(t('editor.noVideoLoaded'));
@@ -525,6 +585,10 @@ export default function VideoEditor() {
     setIsExporting(true);
     setExportProgress(null);
     setExportError(null);
+
+    // 导出期间暂停编辑器预览的 PixiJS 60fps 渲染循环，避免与导出管线争抢同一张 GPU
+    const previewApp = videoPlaybackRef.current?.app;
+    previewApp?.stop();
 
     try {
       const wasPlaying = isPlaying;
@@ -655,6 +719,7 @@ export default function VideoEditor() {
         annotationRegions,
         previewWidth,
         previewHeight,
+        exportStrategy,
         onProgress: (progress: ExportProgress) => {
           setExportProgress(progress);
         },
@@ -700,10 +765,11 @@ export default function VideoEditor() {
       setExportError(errorMessage);
       toast.error(`${t('editor.exportFailed')}: ${errorMessage}`);
     } finally {
+      previewApp?.start();
       setIsExporting(false);
       exporterRef.current = null;
     }
-  }, [videoPath, wallpaper, zoomRegions, trimRegions, shadowIntensity, showBlur, motionBlurEnabled, borderRadius, padding, cropRegion, annotationRegions, isPlaying, aspectRatio, exportQuality, t]);
+  }, [videoPath, wallpaper, zoomRegions, trimRegions, shadowIntensity, showBlur, motionBlurEnabled, borderRadius, padding, cropRegion, annotationRegions, isPlaying, aspectRatio, exportQuality, exportStrategy, t]);
 
   const handleCancelExport = useCallback(() => {
     if (exporterRef.current) {
@@ -870,9 +936,7 @@ export default function VideoEditor() {
             aspectRatio={aspectRatio}
             videoElement={videoPlaybackRef.current?.video || null}
             videoDuration={duration}
-            exportQuality={exportQuality}
-            onExportQualityChange={setExportQuality}
-            onExport={handleExport}
+            onExport={handleOpenExportDialog}
             selectedAnnotationId={selectedAnnotationId}
             annotationRegions={annotationRegions}
             onAnnotationContentChange={handleAnnotationContentChange}
@@ -895,6 +959,19 @@ export default function VideoEditor() {
         isExporting={isExporting}
         error={exportError}
         onCancel={handleCancelExport}
+        onStartExport={handleExport}
+        exportQuality={exportQuality}
+        onExportQualityChange={setExportQuality}
+        exportStrategy={exportStrategy}
+        onExportStrategyChange={setExportStrategy}
+        hardwareProfile={hardwareProfile}
+        effectiveDurationSec={Math.max(
+          0,
+          duration - trimRegions.reduce((acc, r) => acc + Math.max(0, (r.endMs - r.startMs) / 1000), 0)
+        )}
+        sourceWidth={videoPlaybackRef.current?.video?.videoWidth || 1920}
+        sourceHeight={videoPlaybackRef.current?.video?.videoHeight || 1080}
+        hasAnnotations={annotationRegions.length > 0}
       />
     </div>
   );

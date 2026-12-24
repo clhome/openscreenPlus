@@ -27,3 +27,25 @@ export interface VideoFrameData {
 }
 
 export type ExportQuality = 'medium' | 'good' | 'source';
+
+export type ExportStrategy = 'ffmpeg_cpu' | 'hybrid' | 'gpu' | 'cpu';
+
+export interface HardwareProfile {
+  platform: string;
+  cpuModel: string;
+  cpuCores: number;
+  totalMemoryGB: number;
+  gpus: string[];
+  gpuTier: 'high' | 'medium' | 'low';
+}
+
+export interface ExportStrategyOption {
+  id: ExportStrategy;
+  name: string;
+  subtitle: string;
+  estimatedSeconds: number;
+  calibrated?: boolean;
+  recommended: boolean;
+  disabled?: boolean;
+  disabledReason?: string;
+}

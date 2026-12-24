@@ -86,6 +86,27 @@ interface Window {
       pushFrame: (frameBuffer: ArrayBuffer) => Promise<{ ok: boolean; error?: string }>;
       finish: () => Promise<{ ok: boolean; error?: string }>;
       cancel: () => Promise<{ ok: boolean }>;
+      fastExport?: (options: {
+        inputPath: string;
+        outputPath: string;
+        width: number;
+        height: number;
+        fps: number;
+        padding?: number;
+        borderRadius?: number;
+        background?: string;
+        crf?: number;
+        overlayPngBase64?: string;
+        videoRect?: { x: number; y: number; width: number; height: number };
+        cropRect?: { sx: number; sy: number; sw: number; sh: number };
+        segments?: Array<{ start: number; end: number }>;
+        zoomRegions?: Array<{ startSec: number; endSec: number; scale: number; focusX: number; focusY: number }>;
+        hasAudio?: boolean;
+        encoderMode?: 'cpu' | 'auto';
+      }) => Promise<{ success: boolean; outputPath?: string; error?: string }>;
+      onProgress?: (
+        callback: (progress: { percentage: number; speed: string }) => void
+      ) => () => void;
       onDone: (
         callback: (result: { success: boolean; outputPath?: string; error?: string }) => void
       ) => () => void;
@@ -96,6 +117,14 @@ interface Window {
       close: (streamId: string) => Promise<{ ok: boolean; filePath?: string; error?: string }>;
       abort: (streamId: string) => Promise<{ ok: boolean; error?: string }>;
     };
+    getHardwareProfile?: () => Promise<{
+      platform: string;
+      cpuModel: string;
+      cpuCores: number;
+      totalMemoryGB: number;
+      gpus: string[];
+      gpuTier: 'high' | 'medium' | 'low';
+    }>;
     nativeRecorder?: {
       check: () => Promise<{ available: boolean; platform?: string; capabilities?: string[] }>;
       start: (options: {

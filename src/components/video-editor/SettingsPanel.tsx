@@ -16,7 +16,6 @@ import { KeyboardShortcutsHelp } from "./KeyboardShortcutsHelp";
 import { AnnotationSettingsPanel } from "./AnnotationSettingsPanel";
 
 import { type AspectRatio } from "@/utils/aspectRatioUtils";
-import type { ExportQuality } from "@/lib/exporter";
 
 const WALLPAPER_COUNT = 18;
 const WALLPAPER_RELATIVE = Array.from({ length: WALLPAPER_COUNT }, (_, i) => `wallpapers/wallpaper${i + 1}.jpg`);
@@ -71,8 +70,6 @@ interface SettingsPanelProps {
   aspectRatio: AspectRatio;
   videoElement?: HTMLVideoElement | null;
   videoDuration?: number;
-  exportQuality?: ExportQuality;
-  onExportQualityChange?: (quality: ExportQuality) => void;
   onExport?: () => void;
   selectedAnnotationId?: string | null;
   annotationRegions?: AnnotationRegion[];
@@ -121,8 +118,6 @@ export function SettingsPanel({
   aspectRatio,
   videoElement,
   videoDuration: _videoDuration = 0,
-  exportQuality = 'good',
-  onExportQualityChange,
   onExport,
   selectedAnnotationId,
   annotationRegions = [],
@@ -590,44 +585,6 @@ export function SettingsPanel({
       </Tabs>
 
       <div className="mt-4 pt-4 border-t border-white/5">
-        <div className="mb-2 text-xs font-medium text-slate-400">{t('editor.exportQuality')}</div>
-        {/* Export Quality Button Group - 深色主题 */}
-        <div className="mb-2.5 bg-white/5 border border-white/5 p-1 w-full grid grid-cols-3 h-auto rounded-xl">
-          <button
-            onClick={() => onExportQualityChange?.('medium')}
-            className={cn(
-              "py-2 rounded-lg transition-all text-xs font-medium",
-              exportQuality === 'medium'
-                ? "bg-[#34B27B] text-white"
-                : "bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200"
-            )}
-          >
-            {t('common.low')}
-          </button>
-          <button
-            onClick={() => onExportQualityChange?.('good')}
-            className={cn(
-              "py-2 rounded-lg transition-all text-xs font-medium",
-              exportQuality === 'good'
-                ? "bg-[#34B27B] text-white"
-                : "bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200"
-            )}
-          >
-            {t('common.medium')}
-          </button>
-          <button
-            onClick={() => onExportQualityChange?.('source')}
-            className={cn(
-              "py-2 rounded-lg transition-all text-xs font-medium",
-              exportQuality === 'source'
-                ? "bg-[#34B27B] text-white"
-                : "bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200"
-            )}
-          >
-            {t('common.high')}
-          </button>
-        </div>
-
         <Button
           type="button"
           size="lg"
@@ -637,7 +594,6 @@ export function SettingsPanel({
           <Download className="w-5 h-5" />
           <span>{t('editor.exportVideo')}</span>
         </Button>
-
       </div>
     </div>
   );
