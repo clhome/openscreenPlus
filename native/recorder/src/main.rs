@@ -5,6 +5,8 @@ mod audio_win;
 #[cfg(target_os = "windows")]
 mod encoder_win;
 #[cfg(target_os = "windows")]
+mod mouse_win;
+#[cfg(target_os = "windows")]
 mod recorder_win;
 
 #[cfg(target_os = "macos")]

@@ -117,6 +117,9 @@ export function LaunchWindow() {
   }, [toggleRecording]);
 
   useEffect(() => {
+    // 录制期间源选择器已禁用，暂停 500ms 轮询以减少主进程 IPC 唤醒
+    if (recording) return;
+
     const checkSelectedSource = async () => {
       if (window.electronAPI) {
         const source = await window.electronAPI.getSelectedSource();
@@ -134,7 +137,7 @@ export function LaunchWindow() {
 
     const interval = setInterval(checkSelectedSource, 500);
     return () => clearInterval(interval);
-  }, []);
+  }, [recording]);
 
   const openSourceSelector = () => {
     if (window.electronAPI) {
@@ -217,6 +220,13 @@ export function LaunchWindow() {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, [showAudioOptions]);
 
+  // 按需伸缩悬浮窗高度：仅展开音频面板时撑高至 350px，平时与录制/暂停期间收紧至 64px，
+  // 避免大面积透明置顶窗覆盖 CAD 视口触发高频 WM_NCHITTEST 与 DWM 合成冲突
+  useEffect(() => {
+    const targetHeight = showAudioOptions && !recording ? 350 : 64;
+    window.electronAPI?.resizeOverlay(500, targetHeight);
+  }, [showAudioOptions, recording]);
+
   // Windows 平台上 setIgnoreMouseEvents 的 forward 选项不能正常工作
   // 所以我们不使用它，而是依赖 CSS pointer-events 来控制点击区域
   // 窗口本身不设置 ignoreMouseEvents，让 CSS 来处理透明区域的点击穿透
@@ -232,9 +242,15 @@ export function LaunchWindow() {
         className={`w-full max-w-[500px] mx-auto flex items-center justify-between px-4 py-2 ${styles.electronDrag}`}
         style={{
           borderRadius: 16,
-          background: 'linear-gradient(135deg, rgba(30,30,40,0.92) 0%, rgba(20,20,30,0.85) 100%)',
-          backdropFilter: 'blur(32px) saturate(180%)',
-          WebkitBackdropFilter: 'blur(32px) saturate(180%)',
+          background: recording
+            ? 'rgba(24,24,34,0.95)'
+            : 'linear-gradient(135deg, rgba(30,30,40,0.92) 0%, rgba(20,20,30,0.85) 100%)',
+          ...(recording
+            ? {}
+            : {
+                backdropFilter: 'blur(32px) saturate(180%)',
+                WebkitBackdropFilter: 'blur(32px) saturate(180%)',
+              }),
           boxShadow: '0 4px 24px 0 rgba(0,0,0,0.28), 0 1px 3px 0 rgba(0,0,0,0.14) inset',
           border: '1px solid rgba(80,80,120,0.22)',
           minHeight: 44,

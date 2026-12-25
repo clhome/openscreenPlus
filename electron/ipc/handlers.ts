@@ -8,9 +8,24 @@ import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { getRecordingsDir, getDefaultExportDir } from '../main'
-import { uIOhook, UiohookMouseEvent } from 'uiohook-napi'
+import type { UiohookMouseEvent } from 'uiohook-napi'
 import { remuxToMp4 } from '../ffmpegExport'
 import { nativeRecorder } from '../nativeRecorder'
+
+type UiohookModule = typeof import('uiohook-napi')
+let cachedUiohook: UiohookModule['uIOhook'] | null = null
+
+function getUiohook(): UiohookModule['uIOhook'] | null {
+  if (cachedUiohook) return cachedUiohook
+  try {
+    const mod = require('uiohook-napi') as UiohookModule
+    cachedUiohook = mod.uIOhook
+    return cachedUiohook
+  } catch (err) {
+    console.error('Failed to load uiohook-napi:', err)
+    return null
+  }
+}
 
 const execFileAsync = promisify(execFile)
 
@@ -69,6 +84,10 @@ async function detectPhysicalGpus(): Promise<string[]> {
   return []
 }
 
+// 鼠标轨迹仅用于编辑器放大框体标注（支持线性插值），8Hz（125ms）即可满足精度且大幅降低 GetCursorPos 频率
+const MOUSE_SAMPLE_INTERVAL_MS = 125
+const MOUSE_SAMPLE_FPS = Math.round(1000 / MOUSE_SAMPLE_INTERVAL_MS)
+
 let selectedSource: any = null
 let mouseTrackingInterval: NodeJS.Timeout | null = null
 let mousePositions: Array<{ time: number; x: number; y: number }> = []
@@ -81,6 +100,36 @@ let recordingSourceBounds: { x: number; y: number; width: number; height: number
 let isRecordingMouse: boolean = false
 let usingUiohookForRecording: boolean = false
 
+function stopMousePositionSampler(): void {
+  if (mouseTrackingInterval) {
+    clearInterval(mouseTrackingInterval)
+    mouseTrackingInterval = null
+  }
+}
+
+function startMousePositionSampler(): void {
+  stopMousePositionSampler()
+  mouseTrackingInterval = setInterval(() => {
+    if (!isRecordingMouse || isMouseTrackingPaused) return
+    const cursorPos = screen.getCursorScreenPoint()
+    const time = getEffectiveMouseTimeMs()
+
+    let relativeX = cursorPos.x
+    let relativeY = cursorPos.y
+
+    if (recordingSourceBounds) {
+      relativeX = cursorPos.x - recordingSourceBounds.x
+      relativeY = cursorPos.y - recordingSourceBounds.y
+    }
+
+    mousePositions.push({
+      time,
+      x: relativeX,
+      y: relativeY
+    })
+  }, MOUSE_SAMPLE_INTERVAL_MS)
+}
+
 function getEffectiveMouseTimeMs(): number {
   const now = mousePauseStartedAt ?? Date.now()
   return Math.max(0, now - mouseTrackingStartTime - mousePausedTotalMs)
@@ -90,6 +139,8 @@ function pauseMouseTracking(): void {
   if (isRecordingMouse && !isMouseTrackingPaused) {
     isMouseTrackingPaused = true
     mousePauseStartedAt = Date.now()
+    // 暂停期间彻底停止定时器，避免主进程空转唤醒
+    stopMousePositionSampler()
   }
 }
 
@@ -100,6 +151,7 @@ function resumeMouseTracking(): void {
       mousePauseStartedAt = null
     }
     isMouseTrackingPaused = false
+    startMousePositionSampler()
   }
 }
 
@@ -222,7 +274,7 @@ export function registerIpcHandlers(
         const mouseDataPath = path.join(recordingsDir, mouseDataFileName)
         await fs.writeFile(mouseDataPath, JSON.stringify({
           version: 2,  // 升级到 v2，包含点击数据
-          frameRate: 30,
+          frameRate: MOUSE_SAMPLE_FPS,
           sourceWidth: recordingSourceBounds?.width || 0,
           sourceHeight: recordingSourceBounds?.height || 0,
           positions: mousePositions,
@@ -326,7 +378,7 @@ export function registerIpcHandlers(
           const mouseDataPath = result.outputPath.replace(/\.[^.]+$/, '.mouse.json')
           await fs.writeFile(mouseDataPath, JSON.stringify({
             version: 2,
-            frameRate: 30,
+            frameRate: MOUSE_SAMPLE_FPS,
             sourceWidth: recordingSourceBounds?.width || 0,
             sourceHeight: recordingSourceBounds?.height || 0,
             positions: mousePositions,
@@ -401,69 +453,53 @@ export function registerIpcHandlers(
       isMouseTrackingPaused = false
       isRecordingMouse = true
 
-      // Windows 原生录制模式下使用 Rust 侧无钩子 GetAsyncKeyState 轮询接收鼠标点击，
-      // 避免 uIOhook 安装 WH_MOUSE_LL/WH_KEYBOARD_LL 全局低级钩子阻塞中望 CAD 等软件消息队列
+      // Windows 原生录制模式下使用 Rust 侧异步 Raw Input 接收鼠标点击，
+      // 避免加载 uIOhook 安装 WH_MOUSE_LL/WH_KEYBOARD_LL 全局低级钩子阻塞中望 CAD 等软件消息队列
       const useNativeMousePolling = process.platform === 'win32' && nativeRecorder.isActive()
       if (useNativeMousePolling) {
         usingUiohookForRecording = false
         nativeRecorder.setMouseClickListener(recordMouseClick)
       } else {
         nativeRecorder.setMouseClickListener(null)
-        uIOhook.off('mousedown', handleMouseDown)
-        uIOhook.on('mousedown', handleMouseDown)
+        const hook = getUiohook()
+        if (hook) {
+          hook.off('mousedown', handleMouseDown)
+          hook.on('mousedown', handleMouseDown)
 
-        try {
-          uIOhook.start()
-          usingUiohookForRecording = true
-        } catch (err) {
-          usingUiohookForRecording = false
-          console.error('Failed to start uIOhook:', err)
+          try {
+            hook.start()
+            usingUiohookForRecording = true
+          } catch (err) {
+            usingUiohookForRecording = false
+            console.error('Failed to start uIOhook:', err)
+          }
         }
       }
 
-      // 每 33ms 记录一次鼠标位置（约 30fps）
-      mouseTrackingInterval = setInterval(() => {
-        if (isMouseTrackingPaused) return
-        const cursorPos = screen.getCursorScreenPoint()
-        const time = getEffectiveMouseTimeMs()
-
-        // 将屏幕坐标转换为相对于录制区域的坐标
-        let relativeX = cursorPos.x
-        let relativeY = cursorPos.y
-
-        if (recordingSourceBounds) {
-          relativeX = cursorPos.x - recordingSourceBounds.x
-          relativeY = cursorPos.y - recordingSourceBounds.y
-        }
-
-        mousePositions.push({
-          time,
-          x: relativeX,
-          y: relativeY
-        })
-      }, 33)
+      // 低频记录鼠标位置（8Hz，暂停时彻底停止定时器）
+      startMousePositionSampler()
     } else {
       // 停止录制时，停止鼠标追踪和点击监听
       isRecordingMouse = false
       isMouseTrackingPaused = false
       mousePauseStartedAt = null
 
-      if (mouseTrackingInterval) {
-        clearInterval(mouseTrackingInterval)
-        mouseTrackingInterval = null
-      }
+      stopMousePositionSampler()
 
       nativeRecorder.setMouseClickListener(null)
 
       if (usingUiohookForRecording) {
         usingUiohookForRecording = false
-        uIOhook.off('mousedown', handleMouseDown)
+        const hook = getUiohook()
+        if (hook) {
+          hook.off('mousedown', handleMouseDown)
 
-        // 停止 uiohook
-        try {
-          uIOhook.stop()
-        } catch (err) {
-          console.error('Failed to stop uIOhook:', err)
+          // 停止 uiohook
+          try {
+            hook.stop()
+          } catch (err) {
+            console.error('Failed to stop uIOhook:', err)
+          }
         }
       }
 

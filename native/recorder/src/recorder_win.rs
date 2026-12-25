@@ -7,9 +7,6 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
-};
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
@@ -24,6 +21,7 @@ use crate::audio_win::{
     AUDIO_BITS_PER_SAMPLE, AUDIO_BLOCK_ALIGN, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioMixerCapture,
 };
 use crate::encoder_win::{EncoderConfig, TimedVideoEncoder, VideoCodec};
+use crate::mouse_win::MouseClickMonitor;
 use crate::protocol::{
     MonitorInfo, RecorderEvent, StartConfig, align_even_dimension, compute_high_clarity_bitrate,
 };
@@ -184,7 +182,11 @@ impl GraphicsCaptureApiHandler for WgcCaptureHandler {
 }
 
 struct ActiveSession {
-    control: CaptureControl<WgcCaptureHandler, Box<dyn std::error::Error + Send + Sync>>,
+    control: Option<CaptureControl<WgcCaptureHandler, Box<dyn std::error::Error + Send + Sync>>>,
+    capture_config: StartConfig,
+    cursor_setting: CursorCaptureSettings,
+    min_interval: MinimumUpdateIntervalSettings,
+    mouse_monitor: Option<MouseClickMonitor>,
     shared: Arc<SharedState>,
     clock_pump_handle: Option<JoinHandle<()>>,
     output_path: String,
@@ -273,155 +275,84 @@ impl NativeRecorder {
             MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(1.0 / f64::from(fps)))
         };
 
-        let (width, height, bitrate, control) = if let Some(win) = resolve_window(&config) {
+        let (width, height) = if let Some(win) = resolve_window(&config) {
             let raw_w = win.width().unwrap_or(1920).max(64) as u32;
             let raw_h = win.height().unwrap_or(1080).max(64) as u32;
-            let width = align_even_dimension(raw_w);
-            let height = align_even_dimension(raw_h);
-            let bitrate = config
-                .bitrate
-                .unwrap_or_else(|| compute_high_clarity_bitrate(width, height, fps));
-
-            // 在独立线程中初始化编码器，避免在 WGC 回调线程内同步 .join() WinRT 异步操作引发 COM 死锁
-            let enc_cfg = EncoderConfig {
-                width,
-                height,
-                fps,
-                bitrate,
-                codec,
-                audio_enabled,
-                audio_sample_rate: AUDIO_SAMPLE_RATE,
-                audio_channels: AUDIO_CHANNELS,
-                audio_bits_per_sample: AUDIO_BITS_PER_SAMPLE,
-                audio_bitrate: 192_000,
-            };
-            let enc_path = output_path.clone();
-            let encoder = thread::Builder::new()
-                .name("encoder-init".to_string())
-                .spawn(move || TimedVideoEncoder::new(enc_cfg, &enc_path))
-                .map_err(|e| format!("Failed to spawn encoder init thread: {e}"))?
-                .join()
-                .map_err(|_| "Encoder init thread panicked".to_string())??;
-            if let Ok(mut guard) = shared.encoder.lock() {
-                *guard = Some(encoder);
-            }
-
-            let flags = HandlerFlags {
-                shared: Arc::clone(&shared),
-            };
-            let settings = Settings::new(
-                win,
-                cursor_setting,
-                DrawBorderSettings::WithoutBorder,
-                SecondaryWindowSettings::Default,
-                min_interval,
-                DirtyRegionSettings::Default,
-                ColorFormat::Bgra8,
-                flags,
-            );
-            let ctrl = WgcCaptureHandler::start_free_threaded(settings).map_err(|e| {
-                if let Ok(mut guard) = shared.encoder.lock() {
-                    let _ = guard.take();
-                }
-                format!("Failed to start window capture: {e}")
-            })?;
-            (width, height, bitrate, ctrl)
+            (align_even_dimension(raw_w), align_even_dimension(raw_h))
         } else {
             let monitor = resolve_monitor(&config)?;
             let raw_w = monitor.width().unwrap_or(1920);
             let raw_h = monitor.height().unwrap_or(1080);
-            let width = align_even_dimension(raw_w);
-            let height = align_even_dimension(raw_h);
-            let bitrate = config
-                .bitrate
-                .unwrap_or_else(|| compute_high_clarity_bitrate(width, height, fps));
+            (align_even_dimension(raw_w), align_even_dimension(raw_h))
+        };
 
-            let enc_cfg = EncoderConfig {
-                width,
-                height,
-                fps,
-                bitrate,
-                codec,
-                audio_enabled,
-                audio_sample_rate: AUDIO_SAMPLE_RATE,
-                audio_channels: AUDIO_CHANNELS,
-                audio_bits_per_sample: AUDIO_BITS_PER_SAMPLE,
-                audio_bitrate: 192_000,
-            };
-            let enc_path = output_path.clone();
-            let encoder = thread::Builder::new()
-                .name("encoder-init".to_string())
-                .spawn(move || TimedVideoEncoder::new(enc_cfg, &enc_path))
-                .map_err(|e| format!("Failed to spawn encoder init thread: {e}"))?
-                .join()
-                .map_err(|_| "Encoder init thread panicked".to_string())??;
-            if let Ok(mut guard) = shared.encoder.lock() {
-                *guard = Some(encoder);
-            }
+        let bitrate = config
+            .bitrate
+            .unwrap_or_else(|| compute_high_clarity_bitrate(width, height, fps));
 
-            let flags = HandlerFlags {
-                shared: Arc::clone(&shared),
-            };
-            let settings = Settings::new(
-                monitor,
-                cursor_setting,
-                DrawBorderSettings::WithoutBorder,
-                SecondaryWindowSettings::Default,
-                min_interval,
-                DirtyRegionSettings::Default,
-                ColorFormat::Bgra8,
-                flags,
-            );
-            let ctrl = WgcCaptureHandler::start_free_threaded(settings).map_err(|e| {
+        // 在独立线程中初始化编码器，避免在 WGC 回调线程内同步 .join() WinRT 异步操作引发 COM 死锁
+        let enc_cfg = EncoderConfig {
+            width,
+            height,
+            fps,
+            bitrate,
+            codec,
+            audio_enabled,
+            audio_sample_rate: AUDIO_SAMPLE_RATE,
+            audio_channels: AUDIO_CHANNELS,
+            audio_bits_per_sample: AUDIO_BITS_PER_SAMPLE,
+            audio_bitrate: 192_000,
+        };
+        let enc_path = output_path.clone();
+        let encoder = thread::Builder::new()
+            .name("encoder-init".to_string())
+            .spawn(move || TimedVideoEncoder::new(enc_cfg, &enc_path))
+            .map_err(|e| format!("Failed to spawn encoder init thread: {e}"))?
+            .join()
+            .map_err(|_| "Encoder init thread panicked".to_string())??;
+        if let Ok(mut guard) = shared.encoder.lock() {
+            *guard = Some(encoder);
+        }
+
+        let control = start_wgc_capture(&config, cursor_setting, min_interval, Arc::clone(&shared))
+            .inspect_err(|_| {
                 if let Ok(mut guard) = shared.encoder.lock() {
                     let _ = guard.take();
                 }
-                format!("Failed to start monitor capture: {e}")
             })?;
-            (width, height, bitrate, ctrl)
+
+        // 启动异步只读 Raw Input 鼠标点击监听（零全局钩子、零 GetAsyncKeyState 轮询）
+        let mouse_monitor = match MouseClickMonitor::start() {
+            Ok(m) => Some(m),
+            Err(e) => {
+                eprintln!("[RecorderWin] Raw Input mouse monitor init warning: {e}");
+                None
+            }
         };
 
         // 统一媒体时钟泵线程：
         // 1) 开启音频时，按有效录制时钟每 20ms 精确拉取/补静音 PCM，彻底解决静音期音频漂移
         // 2) 画面长时间静止时，每 200ms 复用末帧 Surface 补发心跳帧，防止视频轨截断
-        // 3) 轻量无钩子轮询鼠标按键上升沿，替代 WH_MOUSE_LL 全局钩子，杜绝阻塞 CAD 等软件的消息队列
+        // 3) 暂停期间降频至 100ms 休眠，零输入查询、零 DWM 交互
         let shared_pump = Arc::clone(&shared);
         let clock_pump_handle = Some(
             thread::Builder::new()
                 .name("media-clock-pump".to_string())
                 .spawn(move || {
                     let mut mixer_opt = audio_mixer;
-                    let mut prev_left = false;
-                    let mut prev_right = false;
-                    let mut prev_middle = false;
                     while !shared_pump.stop_requested.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_millis(20));
+                        let is_paused = shared_pump.paused.load(Ordering::Relaxed);
+                        thread::sleep(Duration::from_millis(if is_paused { 100 } else { 20 }));
                         if shared_pump.stop_requested.load(Ordering::Relaxed) {
                             break;
                         }
 
-                        // 无钩子检测鼠标点击（仅在未暂停时上报）
-                        let (left_down, right_down, middle_down) = unsafe {
-                            (
-                                GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0,
-                                GetAsyncKeyState(i32::from(VK_RBUTTON.0)) < 0,
-                                GetAsyncKeyState(i32::from(VK_MBUTTON.0)) < 0,
-                            )
-                        };
-                        if !shared_pump.paused.load(Ordering::Relaxed) {
-                            if left_down && !prev_left {
-                                crate::emit(&RecorderEvent::MouseClick { button: "left" });
+                        if shared_pump.paused.load(Ordering::Relaxed) {
+                            if let Some(ref mixer) = mixer_opt {
+                                mixer.discard_all();
                             }
-                            if right_down && !prev_right {
-                                crate::emit(&RecorderEvent::MouseClick { button: "right" });
-                            }
-                            if middle_down && !prev_middle {
-                                crate::emit(&RecorderEvent::MouseClick { button: "middle" });
-                            }
+                            continue;
                         }
-                        prev_left = left_down;
-                        prev_right = right_down;
-                        prev_middle = middle_down;
 
                         let (started, effective) = {
                             let Ok(clock) = shared_pump.clock.lock() else {
@@ -430,7 +361,7 @@ impl NativeRecorder {
                             (clock.is_started(), clock.effective_duration())
                         };
 
-                        if !started || shared_pump.paused.load(Ordering::Relaxed) {
+                        if !started {
                             if let Some(ref mixer) = mixer_opt {
                                 mixer.discard_all();
                             }
@@ -477,7 +408,11 @@ impl NativeRecorder {
         );
 
         self.session = Some(ActiveSession {
-            control,
+            control: Some(control),
+            capture_config: config.clone(),
+            cursor_setting,
+            min_interval,
+            mouse_monitor,
             shared,
             clock_pump_handle,
             output_path: config.output_path.clone(),
@@ -499,10 +434,20 @@ impl NativeRecorder {
             .session
             .as_mut()
             .ok_or_else(|| "No active recording session".to_string())?;
-        if !session.shared.paused.swap(true, Ordering::Relaxed)
-            && let Ok(mut clock) = session.shared.clock.lock()
-        {
-            clock.pause();
+        if !session.shared.paused.swap(true, Ordering::Relaxed) {
+            if let Ok(mut clock) = session.shared.clock.lock() {
+                clock.pause();
+            }
+            // 暂停期间注销 Raw Input 监听，实现 0 输入投递
+            if let Some(ref monitor) = session.mouse_monitor {
+                monitor.set_paused(true);
+            }
+            // 暂停期间真正停止 WGC 捕获会话，彻底释放 DWM 60Hz 合成与硬件光标介入
+            if let Some(ctrl) = session.control.take()
+                && let Err(e) = ctrl.stop()
+            {
+                eprintln!("[RecorderWin] WGC stop on pause warning: {e}");
+            }
         }
         Ok(())
     }
@@ -512,10 +457,24 @@ impl NativeRecorder {
             .session
             .as_mut()
             .ok_or_else(|| "No active recording session".to_string())?;
-        if session.shared.paused.swap(false, Ordering::Relaxed)
-            && let Ok(mut clock) = session.shared.clock.lock()
-        {
-            clock.resume();
+        if session.shared.paused.load(Ordering::Relaxed) {
+            // 恢复前先重新拉起 WGC 捕获会话（复用现有编码器与时间轴）
+            if session.control.is_none() {
+                let ctrl = start_wgc_capture(
+                    &session.capture_config,
+                    session.cursor_setting,
+                    session.min_interval,
+                    Arc::clone(&session.shared),
+                )?;
+                session.control = Some(ctrl);
+            }
+            if let Some(ref monitor) = session.mouse_monitor {
+                monitor.set_paused(false);
+            }
+            if let Ok(mut clock) = session.shared.clock.lock() {
+                clock.resume();
+            }
+            session.shared.paused.store(false, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -535,11 +494,17 @@ impl NativeRecorder {
             .unwrap_or(Duration::ZERO);
         session.shared.stop_requested.store(true, Ordering::Relaxed);
 
+        if let Some(mut monitor) = session.mouse_monitor.take() {
+            monitor.stop();
+        }
+
         if let Some(handle) = session.clock_pump_handle.take() {
             let _ = handle.join();
         }
 
-        if let Err(e) = session.control.stop() {
+        if let Some(ctrl) = session.control.take()
+            && let Err(e) = ctrl.stop()
+        {
             eprintln!("[RecorderWin] CaptureControl::stop warning: {e}");
         }
 
@@ -579,6 +544,43 @@ impl NativeRecorder {
             duration_ms: final_duration.as_millis() as u64,
             frames,
         })
+    }
+}
+
+fn start_wgc_capture(
+    config: &StartConfig,
+    cursor_setting: CursorCaptureSettings,
+    min_interval: MinimumUpdateIntervalSettings,
+    shared: Arc<SharedState>,
+) -> Result<CaptureControl<WgcCaptureHandler, Box<dyn std::error::Error + Send + Sync>>, String> {
+    let flags = HandlerFlags { shared };
+    if let Some(win) = resolve_window(config) {
+        let settings = Settings::new(
+            win,
+            cursor_setting,
+            DrawBorderSettings::WithoutBorder,
+            SecondaryWindowSettings::Default,
+            min_interval,
+            DirtyRegionSettings::Default,
+            ColorFormat::Bgra8,
+            flags,
+        );
+        WgcCaptureHandler::start_free_threaded(settings)
+            .map_err(|e| format!("Failed to start window capture: {e}"))
+    } else {
+        let monitor = resolve_monitor(config)?;
+        let settings = Settings::new(
+            monitor,
+            cursor_setting,
+            DrawBorderSettings::WithoutBorder,
+            SecondaryWindowSettings::Default,
+            min_interval,
+            DirtyRegionSettings::Default,
+            ColorFormat::Bgra8,
+            flags,
+        );
+        WgcCaptureHandler::start_free_threaded(settings)
+            .map_err(|e| format!("Failed to start monitor capture: {e}"))
     }
 }
 

@@ -35,12 +35,13 @@ export function createHudOverlayWindow(): BrowserWindowType {
   const primaryDisplay = screen.getPrimaryDisplay();
   const { workArea } = primaryDisplay;
 
-  // 窗口高度需要足够容纳底部工具栏及上方弹出的音频设置面板
+  // 默认使用紧凑高度仅包裹底部工具栏，避免大面积透明置顶层覆盖 CAD 等硬件加速窗口；
+  // 展开音频设置面板时由渲染进程通过 resize-overlay 临时扩展至 350px
   const windowWidth = 500;
-  const windowHeight = 350;
+  const windowHeight = 64;
 
   const x = Math.floor(workArea.x + (workArea.width - windowWidth) / 2);
-  // 窗口底部紧贴任务栏上方（留出 16px 间距），工具条贴底渲染，上方空间留给弹出面板
+  // 窗口底部紧贴任务栏上方（留出 16px 间距），工具条贴底渲染
   const y = Math.floor(workArea.y + workArea.height - windowHeight - 16);
 
   const win = new BrowserWindow({
@@ -48,7 +49,7 @@ export function createHudOverlayWindow(): BrowserWindowType {
     height: windowHeight,
     minWidth: 500,
     maxWidth: 500,
-    minHeight: 350,
+    minHeight: 64,
     maxHeight: 600,
     x: x,
     y: y,
