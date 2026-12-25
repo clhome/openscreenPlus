@@ -46,6 +46,7 @@ type RecorderEvent =
   | { event: 'paused' }
   | { event: 'resumed' }
   | { event: 'stopped'; output_path: string; width: number; height: number; duration_ms: number; frames: number }
+  | { event: 'mouse_click'; button: 'left' | 'right' | 'middle' }
   | { event: 'error'; message: string };
 
 function getBinaryName(): string {
@@ -99,6 +100,16 @@ class NativeRecorderService {
   }> = [];
   private readyPromise: Promise<void> | null = null;
   private idleShutdownTimer: NodeJS.Timeout | null = null;
+  private recordingActive = false;
+  private mouseClickListener: ((button: 'left' | 'right' | 'middle') => void) | null = null;
+
+  setMouseClickListener(listener: ((button: 'left' | 'right' | 'middle') => void) | null): void {
+    this.mouseClickListener = listener;
+  }
+
+  isActive(): boolean {
+    return this.recordingActive;
+  }
 
   private cancelIdleShutdown(): void {
     if (this.idleShutdownTimer) {
@@ -160,6 +171,11 @@ class NativeRecorderService {
           return;
         }
 
+        if (ev.event === 'mouse_click') {
+          this.mouseClickListener?.(ev.button);
+          return;
+        }
+
         // 优先分发给匹配的等待者
         const idx = this.pendingResolvers.findIndex((w) => w.match(ev) || ev.event === 'error');
         if (idx >= 0) {
@@ -182,6 +198,7 @@ class NativeRecorderService {
         clearTimeout(readyTimer);
         this.proc = null;
         this.readyPromise = null;
+        this.recordingActive = false;
         const err = new Error(`Native recorder exited unexpectedly (code=${code})`);
         if (!readyDone) {
           readyDone = true;
@@ -269,6 +286,7 @@ class NativeRecorderService {
       );
 
       if (ev.event === 'started') {
+        this.recordingActive = true;
         return {
           success: true,
           outputPath: ev.output_path,
@@ -303,6 +321,7 @@ class NativeRecorderService {
   }
 
   async stop(): Promise<NativeStopResult> {
+    this.recordingActive = false;
     try {
       const ev = await this.sendAndWait({ cmd: 'stop' }, (e) => e.event === 'stopped', 15_000);
       // 录完后延迟释放空闲 Sidecar 进程，使剪辑阶段原生进程内存占用归零
@@ -324,6 +343,7 @@ class NativeRecorderService {
   }
 
   shutdown(): void {
+    this.recordingActive = false;
     if (this.proc && !this.proc.killed) {
       try {
         this.proc.stdin.write(`${JSON.stringify({ cmd: 'quit' })}\n`);

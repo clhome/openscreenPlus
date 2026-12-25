@@ -79,6 +79,7 @@ let mousePauseStartedAt: number | null = null
 let isMouseTrackingPaused: boolean = false
 let recordingSourceBounds: { x: number; y: number; width: number; height: number } | null = null
 let isRecordingMouse: boolean = false
+let usingUiohookForRecording: boolean = false
 
 function getEffectiveMouseTimeMs(): number {
   const now = mousePauseStartedAt ?? Date.now()
@@ -102,7 +103,7 @@ function resumeMouseTracking(): void {
   }
 }
 
-function handleMouseDown(e: UiohookMouseEvent): void {
+function recordMouseClick(button: 'left' | 'right' | 'middle'): void {
   if (!isRecordingMouse || isMouseTrackingPaused) return
 
   const time = getEffectiveMouseTimeMs()
@@ -116,17 +117,21 @@ function handleMouseDown(e: UiohookMouseEvent): void {
     relativeY = cursorPos.y - recordingSourceBounds.y
   }
 
-  let button: 'left' | 'right' | 'middle' = 'left'
-  if (e.button === 1) button = 'left'
-  else if (e.button === 2) button = 'right'
-  else if (e.button === 3) button = 'middle'
-
   mouseClicks.push({
     time,
     x: relativeX,
     y: relativeY,
     button
   })
+}
+
+function handleMouseDown(e: UiohookMouseEvent): void {
+  let button: 'left' | 'right' | 'middle' = 'left'
+  if (e.button === 1) button = 'left'
+  else if (e.button === 2) button = 'right'
+  else if (e.button === 3) button = 'middle'
+
+  recordMouseClick(button)
 }
 
 export function registerIpcHandlers(
@@ -343,12 +348,17 @@ export function registerIpcHandlers(
       onRecordingStateChange(recording, source.name)
     }
 
-    // 录屏期间保持控制条窗口可见，用户可以在控制条中直接停止录制
-    // 不再隐藏窗口，同时也支持通过托盘图标停止录制
+    // 录屏期间保持控制条窗口可见，用户可以在控制条中直接停止录制；
+    // Windows 下录制时排除悬浮窗被 WGC 捕获，减轻透明置顶层与 CAD 硬件加速视口的 DWM/MPO 合成冲突
     const mainWin = getMainWindow()
     if (mainWin && !mainWin.isDestroyed()) {
-      // 录制期间和停止后都保持窗口可见
-      // 用户可以选择通过控制条或托盘图标来停止录制
+      if (process.platform === 'win32') {
+        try {
+          mainWin.setContentProtection(recording)
+        } catch (err) {
+          console.warn('[HUD] setContentProtection failed:', err)
+        }
+      }
     }
 
     // 鼠标位置追踪
@@ -391,15 +401,24 @@ export function registerIpcHandlers(
       isMouseTrackingPaused = false
       isRecordingMouse = true
 
-      // 设置 uiohook 鼠标点击监听（先移除旧监听防止多次录制叠加）
-      uIOhook.off('mousedown', handleMouseDown)
-      uIOhook.on('mousedown', handleMouseDown)
+      // Windows 原生录制模式下使用 Rust 侧无钩子 GetAsyncKeyState 轮询接收鼠标点击，
+      // 避免 uIOhook 安装 WH_MOUSE_LL/WH_KEYBOARD_LL 全局低级钩子阻塞中望 CAD 等软件消息队列
+      const useNativeMousePolling = process.platform === 'win32' && nativeRecorder.isActive()
+      if (useNativeMousePolling) {
+        usingUiohookForRecording = false
+        nativeRecorder.setMouseClickListener(recordMouseClick)
+      } else {
+        nativeRecorder.setMouseClickListener(null)
+        uIOhook.off('mousedown', handleMouseDown)
+        uIOhook.on('mousedown', handleMouseDown)
 
-      // 启动 uiohook
-      try {
-        uIOhook.start()
-      } catch (err) {
-        console.error('Failed to start uIOhook:', err)
+        try {
+          uIOhook.start()
+          usingUiohookForRecording = true
+        } catch (err) {
+          usingUiohookForRecording = false
+          console.error('Failed to start uIOhook:', err)
+        }
       }
 
       // 每 33ms 记录一次鼠标位置（约 30fps）
@@ -434,13 +453,18 @@ export function registerIpcHandlers(
         mouseTrackingInterval = null
       }
 
-      uIOhook.off('mousedown', handleMouseDown)
+      nativeRecorder.setMouseClickListener(null)
 
-      // 停止 uiohook
-      try {
-        uIOhook.stop()
-      } catch (err) {
-        console.error('Failed to stop uIOhook:', err)
+      if (usingUiohookForRecording) {
+        usingUiohookForRecording = false
+        uIOhook.off('mousedown', handleMouseDown)
+
+        // 停止 uiohook
+        try {
+          uIOhook.stop()
+        } catch (err) {
+          console.error('Failed to stop uIOhook:', err)
+        }
       }
 
       // 注意：不要在这里清除 recordingSourceBounds，因为 store-recorded-video 需要用到它

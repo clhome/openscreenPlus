@@ -24,7 +24,7 @@ use windows::Storage::{FileAccessMode, StorageFile};
 use windows::System::Threading::{ThreadPool, WorkItemHandler, WorkItemOptions, WorkItemPriority};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, ID3D11Device,
+    D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISurface;
@@ -38,8 +38,18 @@ struct SendSurface(IDirect3DSurface);
 unsafe impl Send for SendSurface {}
 unsafe impl Sync for SendSurface {}
 
-/// 视频待编码队列最大缓冲帧数（60 帧 ≈ 1 秒 @ 60fps），吸收瞬时编码抖动同时防止无界显存增长
-const MAX_PENDING_VIDEO_FRAMES: usize = 60;
+/// 预分配 GPU 纹理池槽位（避免每帧 CreateTexture2D 冲击驱动与 CAD 渲染队列）
+struct PooledSurface {
+    texture: ID3D11Texture2D,
+    surface: SendSurface,
+}
+unsafe impl Send for PooledSurface {}
+
+/// 预分配 GPU 纹理环形池大小（远大于待编码队列上限，防止覆写编码器在途帧）
+const TEXTURE_POOL_SIZE: usize = 16;
+
+/// 视频待编码队列最大缓冲帧数（6 帧 ≈ 100ms @ 60fps），控制显存峰值防止压垮 CAD 硬件加速上下文
+const MAX_PENDING_VIDEO_FRAMES: usize = 6;
 
 #[derive(Clone, Copy)]
 pub enum VideoCodec {
@@ -76,8 +86,13 @@ pub struct TimedVideoEncoder {
     media_stream_source: MediaStreamSource,
     transcode_thread: Option<JoinHandle<Result<(), String>>>,
     error_notify: Arc<AtomicBool>,
+    stop_notify: Arc<AtomicBool>,
     target_width: u32,
     target_height: u32,
+    texture_pool: Vec<PooledSurface>,
+    texture_pool_format: Option<i32>,
+    texture_pool_cursor: usize,
+    last_surface_slot: Option<usize>,
     last_surface: Option<SendSurface>,
     last_video_pts_ticks: Option<i64>,
     dropped_frames: u64,
@@ -210,6 +225,8 @@ impl TimedVideoEncoder {
         let audio_sr = config.audio_sample_rate;
         let pulled_frames = Arc::new(AtomicU64::new(0));
         let pulled_frames_cb = Arc::clone(&pulled_frames);
+        let stop_notify = Arc::new(AtomicBool::new(false));
+        let stop_notify_cb = Arc::clone(&stop_notify);
         let sample_requested_token = media_stream_source
             .SampleRequested(&TypedEventHandler::<
                 MediaStreamSource,
@@ -229,10 +246,24 @@ impl TimedVideoEncoder {
                     if let Some(ref a_rx) = audio_receiver_opt {
                         let req_clone = request;
                         let rx_clone = Arc::clone(a_rx);
+                        let stop_clone = Arc::clone(&stop_notify_cb);
                         ThreadPool::RunWithPriorityAndOptionsAsync(
                             &WorkItemHandler::new(move |_| {
-                                let pkt =
-                                    rx_clone.lock().ok().and_then(|g| g.recv().ok()).flatten();
+                                let pkt = loop {
+                                    let recv_res = match rx_clone.lock() {
+                                        Ok(g) => g.recv_timeout(Duration::from_millis(100)),
+                                        Err(_) => break None,
+                                    };
+                                    match recv_res {
+                                        Ok(p) => break p,
+                                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                                            if stop_clone.load(Ordering::Relaxed) {
+                                                break None;
+                                            }
+                                        }
+                                        Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+                                    }
+                                };
                                 match pkt {
                                     Some((bytes, ts_ticks)) => {
                                         let buf = CryptographicBuffer::CreateFromByteArray(&bytes)?;
@@ -266,9 +297,24 @@ impl TimedVideoEncoder {
                     let req_clone = request;
                     let rx_clone = Arc::clone(&frame_receiver);
                     let pulled_clone = Arc::clone(&pulled_frames_cb);
+                    let stop_clone = Arc::clone(&stop_notify_cb);
                     ThreadPool::RunWithPriorityAndOptionsAsync(
                         &WorkItemHandler::new(move |_| {
-                            let pkt = rx_clone.lock().ok().and_then(|g| g.recv().ok()).flatten();
+                            let pkt = loop {
+                                let recv_res = match rx_clone.lock() {
+                                    Ok(g) => g.recv_timeout(Duration::from_millis(100)),
+                                    Err(_) => break None,
+                                };
+                                match recv_res {
+                                    Ok(p) => break p,
+                                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                                        if stop_clone.load(Ordering::Relaxed) {
+                                            break None;
+                                        }
+                                    }
+                                    Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+                                }
+                            };
                             match pkt {
                                 Some((surface, ts_ticks)) => {
                                     let sample = MediaStreamSample::CreateFromDirect3D11Surface(
@@ -347,8 +393,13 @@ impl TimedVideoEncoder {
             media_stream_source,
             transcode_thread: Some(transcode_thread),
             error_notify,
+            stop_notify,
             target_width: config.width,
             target_height: config.height,
+            texture_pool: Vec::with_capacity(TEXTURE_POOL_SIZE),
+            texture_pool_format: None,
+            texture_pool_cursor: 0,
+            last_surface_slot: None,
             last_surface: None,
             last_video_pts_ticks: None,
             dropped_frames: 0,
@@ -357,15 +408,21 @@ impl TimedVideoEncoder {
         })
     }
 
-    fn copy_frame_to_owned_surface(&self, frame: &Frame) -> Result<SendSurface, String> {
-        let device: &ID3D11Device = frame.device();
-        let format = frame.color_format();
+    fn ensure_texture_pool(&mut self, device: &ID3D11Device, format: i32) -> Result<(), String> {
+        if !self.texture_pool.is_empty() && self.texture_pool_format == Some(format) {
+            return Ok(());
+        }
+
+        self.texture_pool.clear();
+        self.texture_pool_cursor = 0;
+        self.last_surface_slot = None;
+
         let desc = D3D11_TEXTURE2D_DESC {
             Width: self.target_width,
             Height: self.target_height,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT(format as i32),
+            Format: DXGI_FORMAT(format),
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -376,20 +433,56 @@ impl TimedVideoEncoder {
             MiscFlags: 0,
         };
 
-        let mut texture = None;
-        unsafe {
-            device
-                .CreateTexture2D(&desc, None, Some(&mut texture))
-                .map_err(|e| format!("CreateTexture2D: {e}"))?;
+        for _ in 0..TEXTURE_POOL_SIZE {
+            let mut texture = None;
+            unsafe {
+                device
+                    .CreateTexture2D(&desc, None, Some(&mut texture))
+                    .map_err(|e| format!("CreateTexture2D: {e}"))?;
+            }
+            let texture = texture.ok_or_else(|| "CreateTexture2D returned None".to_string())?;
+            let dxgi_surface: IDXGISurface = texture
+                .cast()
+                .map_err(|e| format!("Cast IDXGISurface: {e}"))?;
+            let inspectable = unsafe {
+                CreateDirect3D11SurfaceFromDXGISurface(&dxgi_surface)
+                    .map_err(|e| format!("CreateDirect3D11SurfaceFromDXGISurface: {e}"))?
+            };
+            let surface: IDirect3DSurface = inspectable
+                .cast()
+                .map_err(|e| format!("Cast IDirect3DSurface: {e}"))?;
+            self.texture_pool.push(PooledSurface {
+                texture,
+                surface: SendSurface(surface),
+            });
         }
-        let texture = texture.ok_or_else(|| "CreateTexture2D returned None".to_string())?;
+
+        self.texture_pool_format = Some(format);
+        Ok(())
+    }
+
+    fn copy_frame_to_owned_surface(
+        &mut self,
+        frame: &Frame,
+    ) -> Result<(SendSurface, usize), String> {
+        let device: &ID3D11Device = frame.device();
+        let format = frame.color_format() as i32;
+        self.ensure_texture_pool(device, format)?;
+
+        let mut slot = self.texture_pool_cursor;
+        if self.last_surface_slot == Some(slot) {
+            slot = (slot + 1) % self.texture_pool.len();
+        }
+        self.texture_pool_cursor = (slot + 1) % self.texture_pool.len();
+
+        let pooled = &self.texture_pool[slot];
         let context = frame.device_context();
 
         if frame.width() < self.target_width || frame.height() < self.target_height {
             let mut rtv = None;
             unsafe {
                 if device
-                    .CreateRenderTargetView(&texture, None, Some(&mut rtv))
+                    .CreateRenderTargetView(&pooled.texture, None, Some(&mut rtv))
                     .is_ok()
                     && let Some(rtv) = rtv
                 {
@@ -412,7 +505,7 @@ impl TimedVideoEncoder {
             };
             unsafe {
                 context.CopySubresourceRegion(
-                    &texture,
+                    &pooled.texture,
                     0,
                     0,
                     0,
@@ -421,23 +514,12 @@ impl TimedVideoEncoder {
                     0,
                     Some(&src_box),
                 );
-                context.Flush();
-                // 必须 Flush：MediaTranscoder 运行在独立的 D3D11 设备上，不 Flush 会读到旧纹理导致严重掉帧
+                // 单次 Flush 确保跨设备可见，避免重复 Flush 冲击 CAD 渲染队列
                 context.Flush();
             }
         }
 
-        let dxgi_surface: IDXGISurface = texture
-            .cast()
-            .map_err(|e| format!("Cast IDXGISurface: {e}"))?;
-        let inspectable = unsafe {
-            CreateDirect3D11SurfaceFromDXGISurface(&dxgi_surface)
-                .map_err(|e| format!("CreateDirect3D11SurfaceFromDXGISurface: {e}"))?
-        };
-        let surface: IDirect3DSurface = inspectable
-            .cast()
-            .map_err(|e| format!("Cast IDirect3DSurface: {e}"))?;
-        Ok(SendSurface(surface))
+        Ok((pooled.surface.clone(), slot))
     }
 
     pub fn last_video_pts_ticks(&self) -> Option<i64> {
@@ -450,8 +532,9 @@ impl TimedVideoEncoder {
             Some(prev) if pts_ticks <= prev => prev + 1,
             _ => pts_ticks.max(0),
         };
-        let owned_surface = self.copy_frame_to_owned_surface(frame)?;
+        let (owned_surface, slot) = self.copy_frame_to_owned_surface(frame)?;
         self.last_surface = Some(owned_surface.clone());
+        self.last_surface_slot = Some(slot);
 
         let enqueued = match self.frame_sender.try_send(Some((owned_surface, pts))) {
             Ok(()) => {
@@ -521,7 +604,8 @@ impl TimedVideoEncoder {
 
     pub fn finish(mut self) -> Result<(), String> {
         // 切勿对有界 SyncSender 调用阻塞 send(None)：若视频队列已满且混流器正等待音频 EOS，会形成死锁。
-        // 直接关闭音视频两个发送端：接收端会自动消费完队列中剩余全部帧后立即返回 Err 作为 EOS。
+        // 直接通知停止并关闭音视频两个发送端：接收端会自动消费完队列中剩余全部帧后立即返回 EOS。
+        self.stop_notify.store(true, Ordering::Relaxed);
         let _ = self.frame_sender.try_send(None);
         if let Some(ref tx) = self.audio_sender {
             let _ = tx.send(None);
@@ -554,6 +638,7 @@ impl TimedVideoEncoder {
 
 impl Drop for TimedVideoEncoder {
     fn drop(&mut self) {
+        self.stop_notify.store(true, Ordering::Relaxed);
         let _ = self.frame_sender.try_send(None);
         if let Some(ref tx) = self.audio_sender {
             let _ = tx.send(None);

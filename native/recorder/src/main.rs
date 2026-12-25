@@ -48,7 +48,7 @@ impl NativeRecorder {
     }
 }
 
-fn emit(event: &RecorderEvent) {
+pub(crate) fn emit(event: &RecorderEvent) {
     if let Ok(line) = serde_json::to_string(event) {
         let mut stdout = io::stdout().lock();
         let _ = writeln!(stdout, "{line}");

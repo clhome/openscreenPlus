@@ -94,6 +94,9 @@ pub enum RecorderEvent {
         duration_ms: u64,
         frames: u64,
     },
+    MouseClick {
+        button: &'static str,
+    },
     Error {
         message: String,
     },
