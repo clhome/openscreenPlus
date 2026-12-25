@@ -36,7 +36,8 @@
 
 ## ✨ Highlights
 
-- **Native Hardware-Accelerated Recording**: Powered by a Rust native recorder sidecar (`windows-capture` + `WASAPI` + Direct3D11 on Windows) for sharper clarity and higher stability.
+- **Native Hardware-Accelerated Recording**: Powered by a Rust native recorder sidecar (`windows-capture` + `WASAPI` + Direct3D11 texture ring pool on Windows) for sharper clarity, lower VRAM usage, and higher stability.
+- **Zero-Blocking Input for CAD & Pro Apps**: Uses asynchronous Windows Raw Input and a compact HUD overlay without global low-level mouse hooks, keeping cursor movement smooth while recording or paused over CAD and GPU-accelerated apps.
 - **Automatic Internationalization**: Automatically detects system locale and switches between English and Chinese out of the box.
 - **Polished Presentation Visuals**: Built-in wallpapers, gradient backgrounds, rounded corners, shadows, motion blur, and smooth zoom animations.
 - **Fast & Consistent Exporting**: Accelerated rendering pipeline with frame-drop protection so exported videos match the editor preview accurately.
@@ -50,7 +51,8 @@
 - ✅ Record full screens or specific application windows with multi-monitor preview and one-click refresh
 - ✅ Flexible audio modes: **Mute / System Audio / Microphone / System + Mic**
 - ✅ Automatic audio device detection with live microphone level indicator during recording
-- ✅ 3-second pre-recording countdown and pause/resume support at any time
+- ✅ 3-second pre-recording countdown and true pause/resume support (releases capture and input listeners while paused)
+- ✅ Lightweight mouse trajectory and async click capture designed for CAD and hardware-accelerated apps without cursor stutter
 - ✅ Customizable save directory and application preferences
 
 ### 🎬 Editing
